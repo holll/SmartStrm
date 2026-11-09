@@ -80,6 +80,25 @@ test('settings wait for storage and prohibit both saves on incomplete or failed 
  h.context.api=()=>Promise.reject(new Error('offline'));await h.run('loadSettings()');assert.equal(h.run('SETTINGS_READY'),false);assert.equal(h.element('saveWhBtn').disabled,true);assert.equal(h.element('saveSettingsBtn').disabled,true);
 });
 
+for(const protocol of ['http:','https:']) test(`webhook display, copy and regeneration follow browser ${protocol}`,async()=>{
+ const h=harness();h.context.location.protocol=protocol;let token='old-token';
+ h.context.api=async(p)=>{
+  if(p==='/api/settings')return {strm:{media_ext:[],copy_ext:[]}};
+  if(p==='/api/storages')return [];
+  if(p==='/api/webhook/regenerate'){token='new-token';return {ok:true};}
+  return {trigger:`${protocol==='https:'?'http:':'https:'}//example.com:8443/webhook/${token}`};
+ };
+ await h.run('loadSettings()');
+ const check=()=>{
+  const expected=`${protocol}//example.com:8443/webhook/${token}`,html=h.element('webhookInfo').innerHTML;
+  assert.ok(html.includes(`value="${expected}"`));
+  assert.ok(html.includes(`copyText('${expected}')`));
+  assert.equal(h.run('SETTINGS_READY'),true);
+ };
+ check();await h.run('regenerateWebhook()');await tick();check();
+ assert.equal(token,'new-token');
+});
+
 for(const stream of ['state','log']) test(`${stream} SSE reconnects on normal EOF and close cancels retry`,async()=>{
  const h=harness();let calls=0;h.context.fetch=async()=>{calls++;return {ok:true,body:{getReader:()=>({read:async()=>({done:true})})}};};
  if(stream==='log')h.run("selectLog('task')");else h.run('startStateStream()');await tick();

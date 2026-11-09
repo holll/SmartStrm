@@ -1027,10 +1027,12 @@ async function loadSettings() {
     document.getElementById('s-saveDir').value = s.strm.save_dir;
     document.getElementById('s-strmBase').value = s.strm.strm_base || '';
     document.getElementById('s-urlEncode').checked = s.strm.url_encode;
+    // 跟随浏览器协议，避免 HTTPS 反向代理到 HTTP 后端时显示错误协议。
+    const webhookURL = (wh.trigger || '').replace(/^https?:/, location.protocol);
     document.getElementById('webhookInfo').innerHTML =
-      `<input type="text" class="form-control" value="${esc(wh.trigger)}" readonly title="任务触发与 Emby 删除同步共用地址">
+      `<input type="text" class="form-control" value="${esc(webhookURL)}" readonly title="任务触发与 Emby 删除同步共用地址">
        <button class="btn btn-outline-dark" type="button" title="重置" onclick="regenerateWebhook()"><i class="bi bi-arrow-repeat"></i></button>
-       <button class="btn btn-outline-dark border-start-0" type="button" title="复制" onclick="copyText('${esc(wh.trigger)}')"><i class="bi bi-clipboard"></i></button>`;
+       <button class="btn btn-outline-dark border-start-0" type="button" title="复制" onclick="copyText('${esc(webhookURL)}')"><i class="bi bi-clipboard"></i></button>`;
     // Emby 删除同步配置
     const es = wh.emby_sync || {};
     document.getElementById('wh-embyEnabled').checked = !!es.enabled;
