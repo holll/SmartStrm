@@ -38,7 +38,7 @@ Go 语言实现的 STRM 生成工具，仅保留 STRM 相关功能：OpenList/AL
 
 ## 快速开始
 
-**无配置文件**，参数极简：
+**无配置文件**，参数极简。源码构建需要 Go 1.27.4 或更新版本；GitHub 发布构建从 `go.mod` 读取 Go 版本。Go 1.27 构建的 macOS 二进制需要 macOS 13 Ventura 或更新版本。
 
 ```bash
 # 构建
@@ -89,22 +89,22 @@ https://alist.example.com/d/115/FC2/A/ADN-468.mp4
 
 ## Docker 部署要点
 
-- `save_dir` 为容器内路径（默认 `/strm`），需将宿主机 STRM 目录挂载到容器并供 Emby 共享
-- Emby 容器内 STRM 目录路径须与 `webhook.emby_delete_sync.strm_in_emby` 一致
-- 配置文件挂载：`-v /host/config.yaml:/app/config.yaml`
+- 将宿主机的 STRM 目录挂载到容器内可写路径（如 `/strm`），并在「系统设置」中将生成根目录设置为该路径。默认的 `./strm` 是相对运行目录的路径，不是 `/strm`。
+- 若启用 Emby 删除同步，在「系统设置 → Webhook」填写 Emby 自己看到的 STRM 目录路径，它可以与 SmartStrm 容器内的路径不同。
+- 持久化容器运行目录下的 `data/`（包含 SQLite 数据库 `data.db`）；应用不读取 `config.yaml`。
 
 ## 项目结构
 
 ```
 cmd/server/         入口 + 内置 Web 管理页(embed)
-internal/config/    config.yaml 加载/保存
+internal/config/    配置结构、校验与运行时快照
+internal/db/        SQLite 配置、缓存、运行与审计记录
 internal/driver/    OpenList/AList 驱动（分页列表、fs/get、remove、rename）
 internal/plugins/   插件接口与 5 个内置插件
 internal/generator/ STRM 生成核心（扫描→过滤→插件链→生成）
 internal/task/      任务管理与 Cron 调度
 internal/api/       管理 REST API（Bearer token 认证）
 internal/webhook/   任务触发 + Emby 删除同步
-mock/               mock OpenList 服务器 + 冒烟测试脚本
 docs/               技术文档
 ```
 

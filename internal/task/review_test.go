@@ -21,7 +21,7 @@ func TestRunArchiveBeyondLiveLimitIsFrozenAndPersistent(t *testing.T) {
 	defer database.Close()
 	b := NewLogBuffer(logBufferMax)
 	b.retain = true
-	for i := 0; i < logBufferMax+100; i++ {
+	for i := range logBufferMax + 100 {
 		b.Logf("INFO", "line %d", i)
 	}
 	lines := b.Freeze()
@@ -83,7 +83,7 @@ func TestRunArchivePersistsInBoundedBatchesAndRetriesFailures(t *testing.T) {
 				}
 				return persistRunLogs(database, id, lines)
 			}
-			for i := 0; i < 5100; i++ {
+			for i := range 5100 {
 				b.Logf("INFO", "line %d", i)
 			}
 			if !fail && len(b.archive) != 100 {
@@ -164,7 +164,7 @@ func TestSlowLogSubscriberMustResynchronize(t *testing.T) {
 	b := NewLogBuffer(2000)
 	ch, _, unsub := b.Subscribe()
 	defer unsub()
-	for i := 0; i < 1100; i++ {
+	for i := range 1100 {
 		b.Logf("INFO", "%d", i)
 	}
 	n := 0
@@ -222,7 +222,7 @@ func TestSequentialRunsHaveIndependentDurableLogs(t *testing.T) {
 	}
 	defer database.Close()
 	m := New(cfg, database)
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if err := m.Run("t"); err != nil {
 			t.Fatal(err)
 		}

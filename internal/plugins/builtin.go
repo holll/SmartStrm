@@ -100,7 +100,7 @@ func (p *ScanFilter) Override(env *Env, mediaExt []string, mediaSize int, copyEx
 // splitExt 逗号分隔后缀转列表
 func splitExt(s string) []string {
 	var out []string
-	for _, e := range strings.Split(s, ",") {
+	for e := range strings.SplitSeq(s, ",") {
 		if e = strings.TrimSpace(e); e != "" {
 			out = append(out, strings.ToLower(strings.TrimPrefix(e, ".")))
 		}
@@ -141,7 +141,7 @@ func (p *SkipKeyword) ShouldSkip(env *Env, name string, isDir bool) bool {
 			match = re.MatchString(name)
 		}
 	} else {
-		for _, k := range strings.Split(keywords, ",") {
+		for k := range strings.SplitSeq(keywords, ",") {
 			if k = strings.TrimSpace(k); k != "" && strings.Contains(name, k) {
 				match = true
 				break

@@ -159,7 +159,7 @@ func TaskDir(root, name string) (string, error) {
 	if name == "" || strings.ContainsAny(name, "\\\x00:") || strings.HasPrefix(name, "/") {
 		return "", fmt.Errorf("非法任务名")
 	}
-	for _, part := range strings.Split(name, "/") {
+	for part := range strings.SplitSeq(name, "/") {
 		if part == "" || part == "." || part == ".." {
 			return "", fmt.Errorf("非法任务路径组件")
 		}

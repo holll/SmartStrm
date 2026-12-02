@@ -52,15 +52,41 @@ type apiResp struct {
 	Data    json.RawMessage `json:"data"`
 }
 
-// listData /api/fs/list 响应
-type listData struct {
-	Content []struct {
-		Name     string `json:"name"`
-		Size     int64  `json:"size"`
-		IsDir    bool   `json:"is_dir"`
-		Modified string `json:"modified"`
-	} `json:"content"`
-	Total int64 `json:"total"`
+type fileData struct {
+	Name     string `json:"name"`
+	Size     *int64 `json:"size"`
+	IsDir    *bool  `json:"is_dir"`
+	Modified string `json:"modified"`
+}
+
+func (d fileData) file() (File, error) {
+	if d.Name == "" || d.IsDir == nil {
+		return File{}, fmt.Errorf("OpenList 对象缺少 name 或 is_dir")
+	}
+	f := File{Name: d.Name, Size: -1, IsDir: *d.IsDir, Modified: parseOpenListTime(d.Modified)}
+	if d.Size != nil {
+		f.Size = *d.Size
+	}
+	return f, nil
+}
+
+// OpenList paginates list responses (100 entries per page). The same bound
+// also covers metadata and write acknowledgements from the upstream API.
+const maxOpenListResponseBytes = 4 << 20
+
+type openListAPIError struct {
+	endpoint string
+	code     int
+	message  string
+}
+
+func (e *openListAPIError) Error() string {
+	const maxMessageRunes = 256
+	message := []rune(e.message)
+	if len(message) > maxMessageRunes {
+		return fmt.Sprintf("OpenList %s: code=%d message=%q…", e.endpoint, e.code, string(message[:maxMessageRunes]))
+	}
+	return fmt.Sprintf("OpenList %s: code=%d message=%q", e.endpoint, e.code, e.message)
 }
 
 // parseOpenListTime 兼容解析 OpenList 返回的时间格式：
@@ -117,18 +143,24 @@ func (o *OpenList) post(ctx context.Context, api string, payload any) (apiResp, 
 		return resp, err
 	}
 	defer r.Body.Close()
-	data, err := io.ReadAll(r.Body)
-	if err != nil {
-		return resp, err
-	}
 	if r.StatusCode != http.StatusOK {
 		return resp, fmt.Errorf("OpenList HTTP %d", r.StatusCode)
 	}
+	if r.ContentLength > maxOpenListResponseBytes {
+		return resp, fmt.Errorf("OpenList %s: 响应体超过 %d 字节", api, maxOpenListResponseBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxOpenListResponseBytes+1))
+	if err != nil {
+		return resp, err
+	}
+	if len(data) > maxOpenListResponseBytes {
+		return resp, fmt.Errorf("OpenList %s: 响应体超过 %d 字节", api, maxOpenListResponseBytes)
+	}
 	if err := json.Unmarshal(data, &resp); err != nil {
-		return resp, fmt.Errorf("OpenList 响应解析失败: %s", string(data))
+		return resp, fmt.Errorf("OpenList %s: 响应解析失败: %w", api, err)
 	}
 	if resp.Code != 200 {
-		return resp, fmt.Errorf("OpenList %s: code=%d message=%s", api, resp.Code, resp.Message)
+		return resp, &openListAPIError{endpoint: api, code: resp.Code, message: resp.Message}
 	}
 	return resp, nil
 }
@@ -191,46 +223,65 @@ func (o *OpenList) list(ctx context.Context, path string, refresh bool) ([]File,
 		} else if expectedTotal != nil {
 			return nil, fmt.Errorf("OpenList list 分页缺少 total")
 		}
-		var entries []map[string]json.RawMessage
+		var entries []fileData
 		if err := json.Unmarshal(content, &entries); err != nil {
 			return nil, err
 		}
 		for _, entry := range entries {
-			var name string
-			var isDir *bool
-			if err := json.Unmarshal(entry["name"], &name); err != nil || name == "" || seen[name] {
-				return nil, fmt.Errorf("OpenList list 名称缺失或分页重复")
+			f, err := entry.file()
+			if err != nil {
+				return nil, err
 			}
-			if err := json.Unmarshal(entry["is_dir"], &isDir); err != nil || isDir == nil {
-				return nil, fmt.Errorf("OpenList list 缺少 is_dir")
+			if seen[f.Name] {
+				return nil, fmt.Errorf("OpenList list 名称分页重复")
 			}
-			seen[name] = true
-		}
-		var d listData
-		if err := json.Unmarshal(resp.Data, &d); err != nil {
-			return nil, err
-		}
-		for _, c := range d.Content {
-			f := File{Name: c.Name, Size: c.Size, IsDir: c.IsDir}
-			f.Modified = parseOpenListTime(c.Modified)
+			seen[f.Name] = true
 			files = append(files, f)
 		}
 		if total != nil && int64(len(files)) > *total {
 			return nil, fmt.Errorf("OpenList list 超出 total")
 		}
-		if total != nil && int64(len(files)) < *total && len(d.Content) == 0 {
+		if total != nil && int64(len(files)) < *total && len(entries) == 0 {
 			return nil, fmt.Errorf("OpenList list 分页不完整")
 		}
 		// 服务端返回 total 时用它判断是否还有下一页，避免恰好整页时的多余空请求
 		if total != nil && int64(len(files)) >= *total {
 			break
 		}
-		if total == nil && len(d.Content) < listPerPage {
+		if total == nil && len(entries) < listPerPage {
 			break
 		}
 		page++
 	}
 	return files, nil
+}
+
+// Stat queries a single OpenList object. A proxy 404, malformed/empty data,
+// or a generic upstream failure is not proof that the object is absent.
+func (o *OpenList) Stat(ctx context.Context, path string) (File, error) {
+	resp, err := o.post(ctx, "/api/fs/get", map[string]string{"path": path, "password": ""})
+	if err != nil {
+		if apiErr, ok := errors.AsType[*openListAPIError](err); ok {
+			message := strings.ToLower(strings.TrimSpace(apiErr.message))
+			objectMissing := message == "object not found" || strings.HasSuffix(message, ": object not found")
+			if (apiErr.code == 404 || apiErr.code == 500) && objectMissing {
+				return File{}, ErrNotFound
+			}
+		}
+		return File{}, err
+	}
+	var entry fileData
+	if err := json.Unmarshal(resp.Data, &entry); err != nil {
+		return File{}, fmt.Errorf("OpenList get 响应解析失败: %w", err)
+	}
+	f, err := entry.file()
+	if err != nil {
+		return File{}, err
+	}
+	if _, name := SplitPath(path); name != "" && f.Name != name {
+		return File{}, fmt.Errorf("OpenList get 返回的对象名称与请求不符")
+	}
+	return f, nil
 }
 
 // Remove 删除路径（文件或目录）
@@ -263,13 +314,14 @@ func (o *OpenList) Move(ctx context.Context, srcDir, dstDir string, names []stri
 // SplitPath 把完整路径拆为父目录与条目名；根级父目录为 "/"
 func SplitPath(path string) (dir, name string) {
 	path = strings.TrimSuffix(path, "/")
-	if i := strings.LastIndex(path, "/"); i >= 0 {
-		if i == 0 {
-			return "/", path[1:]
-		}
-		return path[:i], path[i+1:]
+	parent, base, found := strings.CutLast(path, "/")
+	if !found {
+		return "/", path
 	}
-	return "/", path
+	if parent == "" {
+		parent = "/"
+	}
+	return parent, base
 }
 
 // DownloadURL 构造路径兼容模式的直链 URL（OpenList /d/ 下载路径）

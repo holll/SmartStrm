@@ -76,6 +76,7 @@ func (d *DB) Close() error { return d.conn.Close() }
 
 func (d *DB) migrate() error {
 	stmts := []string{
+		artifactSchema,
 		`CREATE TABLE IF NOT EXISTS runs (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			task TEXT NOT NULL,

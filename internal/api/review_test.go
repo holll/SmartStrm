@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"smartstrm/internal/config"
@@ -77,7 +78,7 @@ func TestStorageDeletionReferenceAndDatabaseFailureAreAtomic(t *testing.T) {
 
 func TestLoginGlobalRateLimitCannotBeBypassedWithForwardedIPs(t *testing.T) {
 	s, r, _ := testAPI(t)
-	for i := 0; i < 21; i++ {
+	for i := range 21 {
 		req := httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"username":"not-admin","password":"bad"}`))
 		req.RemoteAddr = "192.0.2.10:1234"
 		req.Header.Set("Content-Type", "application/json")
@@ -126,17 +127,15 @@ func TestLoginConcurrencyBudgetAndBodyCaps(t *testing.T) {
 	started := make(chan struct{}, 2)
 	release := make(chan struct{})
 	var wg sync.WaitGroup
-	for i := 0; i < 2; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 2 {
+		wg.Go(func() {
 			req := httptest.NewRequest("POST", "/api/login", nil)
 			req.Body = &blockedLoginBody{started: started, release: release, reader: strings.NewReader(`{"username":"wrong"}`)}
 			req.Header.Set("Content-Type", "application/json")
 			r.ServeHTTP(httptest.NewRecorder(), req)
-		}()
+		})
 	}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		select {
 		case <-started:
 		case <-time.After(5 * time.Second):
@@ -166,10 +165,61 @@ func TestLoginConcurrencyBudgetAndBodyCaps(t *testing.T) {
 	}
 }
 
-func TestSSETruncationHasExplicitResyncNotice(t *testing.T) {
+func TestCredentialChangeRevokesPriorSessionsAndRejectsStalePublication(t *testing.T) {
 	s, r, _ := testAPI(t)
+	epoch := s.credentialVersion()
+	stream, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.sseConns[1] = sseConn{cancel: cancel, tok: "test"}
+	if changed, err := s.commitPassword(epoch, "fixture-password"); err != nil || !changed {
+		t.Fatalf("password change: changed=%v err=%v", changed, err)
+	}
+	if stream.Err() != context.Canceled || request(r, "GET", "/api/settings", nil).Code != http.StatusUnauthorized {
+		t.Fatal("previous session or stream still active")
+	}
+	if changed, err := s.commitPassword(epoch, "another-fixture-password"); err != nil || changed {
+		t.Fatalf("stale password change: changed=%v err=%v", changed, err)
+	}
+	if s.publishSession(epoch, "stale") || !s.publishSession(s.credentialVersion(), "fresh") {
+		t.Fatal("publication not scoped to current credential version")
+	}
+}
+
+func TestCompletedTaskLogStreamEndsExplicitly(t *testing.T) {
+	_, r, _ := testAPI(t)
+	w := request(r, "GET", "/api/tasks/log/stream?name=task", nil)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "event: done\ndata: {}") || strings.Contains(w.Body.String(), "event: resync") {
+		t.Fatalf("status=%d frames=%q", w.Code, w.Body.String())
+	}
+}
+
+func TestSSETruncationHasExplicitResyncNotice(t *testing.T) {
+	s, r, cfg := testAPI(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	markStarted := sync.OnceFunc(func() { close(started) })
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		markStarted()
+		select {
+		case <-req.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(func() { close(release); remote.Close() })
+	next := cfg.Snapshot()
+	next.Storages[0].URL = remote.URL
+	cfg.Replace(next)
+	if err := s.mgr.Run("task"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.mgr.Stop("task") })
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("scan never started")
+	}
 	b := s.mgr.Log("task")
-	for i := 0; i < 50010; i++ {
+	for i := range 50010 {
 		b.Logf("INFO", "line %d", i)
 	}
 	// Cancelled context allows deterministic frame inspection without a real socket.

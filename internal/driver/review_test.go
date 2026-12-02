@@ -1,11 +1,11 @@
 package driver
 
 import (
-	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 )
 
@@ -23,9 +23,10 @@ func TestListResponseShapeAndEmptyDirectories(t *testing.T) {
 		{`{"content":[]}`, true},
 	} {
 		t.Run(tc.data, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprintf(w, `{"code":200,"data":%s}`, tc.data) }))
-			defer srv.Close()
-			_, err := NewOpenList(srv.URL, "").List(context.Background(), "/")
+			o := openListWithTestHandler(t, "", func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprintf(w, `{"code":200,"data":%s}`, tc.data)
+			})
+			_, err := o.List(t.Context(), "/")
 			if (err == nil) != tc.valid {
 				t.Fatalf("valid=%v err=%v", tc.valid, err)
 			}
@@ -36,13 +37,17 @@ func TestListResponseShapeAndEmptyDirectories(t *testing.T) {
 func TestListHonorsTotalAcrossShortPagesAndRejectsIncomplete(t *testing.T) {
 	for _, mode := range []string{"short pages", "incomplete", "duplicate", "changed total"} {
 		t.Run(mode, func(t *testing.T) {
-			calls := 0
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls++
+			var calls atomic.Int32
+			o := openListWithTestHandler(t, "", func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
 				var req struct {
 					Page int `json:"page"`
 				}
-				json.NewDecoder(r.Body).Decode(&req)
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Errorf("解析分页请求体: %v", err)
+					http.Error(w, "bad request", http.StatusBadRequest)
+					return
+				}
 				total := 2
 				name := fmt.Sprint(req.Page)
 				if req.Page == 2 {
@@ -57,15 +62,39 @@ func TestListHonorsTotalAcrossShortPagesAndRejectsIncomplete(t *testing.T) {
 					}
 				}
 				fmt.Fprintf(w, `{"code":200,"data":{"content":[{"name":%q,"is_dir":false}],"total":%d}}`, name, total)
-			}))
-			defer srv.Close()
-			files, err := NewOpenList(srv.URL, "").List(context.Background(), "/")
+			})
+			files, err := o.List(t.Context(), "/")
 			if mode == "short pages" {
-				if err != nil || len(files) != 2 || calls != 2 {
-					t.Fatal(files, err, calls)
+				if n := calls.Load(); err != nil || len(files) != 2 || n != 2 {
+					t.Fatal(files, err, n)
 				}
 			} else if err == nil {
 				t.Fatal("accepted unsafe listing", files)
+			}
+		})
+	}
+}
+
+func TestOpenListStatMissingObject(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		body    string
+		missing bool
+	}{
+		{"API missing", http.StatusOK, `{"code":404,"message":"object not found"}`, true},
+		{"API wrapped missing", http.StatusOK, `{"code":500,"message":"failed to get object: object not found"}`, true},
+		{"HTTP 404", http.StatusNotFound, `{"code":404,"message":"object not found"}`, false},
+		{"API generic error", http.StatusOK, `{"code":500,"message":"backend error"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := openListWithTestHandler(t, "", func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			})
+			_, err := o.Stat(t.Context(), "/movie.mp4")
+			if err == nil || errors.Is(err, ErrNotFound) != tc.missing {
+				t.Fatalf("Stat error = %v; want ErrNotFound: %v", err, tc.missing)
 			}
 		})
 	}

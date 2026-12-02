@@ -13,9 +13,6 @@
 </head>
 <body>
 
-<!-- 移动端侧边栏开关 -->
-<button class="top-nav-toggle" id="sidebarToggle" aria-controls="sidebar" aria-expanded="false" aria-label="打开菜单" onclick="toggleSidebar()"><i class="bi bi-list"></i></button>
-
 <!-- LOGIN -->
 <div id="login" style="display:none">
   <div class="login-container">
@@ -45,11 +42,16 @@
 
 <!-- APP -->
 <div id="app" style="display:none">
+  <div class="mobile-header" id="mobileHeader">
+    <button type="button" class="top-nav-toggle" id="sidebarToggle" aria-controls="sidebar" aria-expanded="false" aria-label="打开菜单" onclick="toggleSidebar()"><i class="bi bi-list" aria-hidden="true"></i></button>
+    <span>SmartStrm-Go</span>
+  </div>
 
   <!-- SIDEBAR -->
   <header class="sidebar" id="sidebar" tabindex="-1" aria-label="主导航">
     <div class="sidebar-header">
-      <div class="sidebar-brand"><span class="logo-icon-sm"><i class="bi bi-film"></i></span>SmartStrm-Go</div>
+      <div class="sidebar-brand"><span class="logo-icon-sm"><i class="bi bi-film" aria-hidden="true"></i></span>SmartStrm-Go</div>
+      <button type="button" class="btn btn-outline-secondary sidebar-close" aria-label="关闭菜单" onclick="closeSidebar()"><i class="bi bi-x-lg" aria-hidden="true"></i></button>
     </div>
     <nav class="nav flex-column sidebar-nav">
       <div class="nav-group-label">核心</div>
@@ -104,9 +106,9 @@
           <h5 class="mb-0"><i class="bi bi-activity me-2 text-primary"></i>任务状态速览</h5>
           <div><button class="btn btn-primary btn-sm me-2" onclick="runAll()"><i class="bi bi-play-fill"></i>运行全部</button><button class="btn btn-primary btn-sm" onclick="openTask()"><i class="bi bi-plus"></i>添加任务</button></div>
         </div>
-        <div class="table-wrap">
+        <div class="table-wrap" tabindex="0" role="region" aria-label="任务状态速览">
           <table class="table table-hover">
-            <thead><tr><th>任务</th><th>状态</th><th class="num">开始</th><th class="num">结束</th><th class="num">生成</th><th class="num">复制</th><th class="num">清理</th><th class="num">跳过</th><th class="num">下次运行</th><th>错误</th></tr></thead>
+            <thead><tr><th scope="col">任务</th><th scope="col">状态</th><th scope="col" class="num">开始</th><th scope="col" class="num">结束</th><th scope="col" class="num">生成</th><th scope="col" class="num">复制</th><th scope="col" class="num">清理</th><th scope="col" class="num">跳过</th><th scope="col" class="num">下次运行</th><th scope="col">错误</th></tr></thead>
             <tbody id="ovStatusRows" aria-live="polite"></tbody>
           </table>
         </div>
@@ -116,9 +118,9 @@
           <h5 class="mb-0"><i class="bi bi-clock-history me-2 text-primary"></i>最近运行</h5>
           <button class="btn btn-outline-secondary btn-sm" onclick="showPage('tasks')">查看全部</button>
         </div>
-        <div class="table-wrap">
+        <div class="table-wrap" tabindex="0" role="region" aria-label="最近运行">
           <table class="table table-hover">
-            <thead><tr><th class="num">#</th><th>任务</th><th class="num">开始</th><th class="num">耗时</th><th>状态</th><th class="num">生成</th><th class="num">复制</th><th class="num">清理</th><th class="num">跳过</th></tr></thead>
+            <thead><tr><th scope="col" class="num">#</th><th scope="col">任务</th><th scope="col" class="num">开始</th><th scope="col" class="num">耗时</th><th scope="col">状态</th><th scope="col" class="num">生成</th><th scope="col" class="num">复制</th><th scope="col" class="num">清理</th><th scope="col" class="num">跳过</th></tr></thead>
             <tbody id="ovRunRows"></tbody>
           </table>
         </div>
@@ -132,27 +134,27 @@
           <h5 class="mb-0"><i class="bi bi-list-task me-2 text-primary"></i>任务管理</h5>
           <div><button class="btn btn-primary btn-sm me-2" onclick="runAll()"><i class="bi bi-play-fill"></i>运行所有</button><button class="btn btn-primary btn-sm" onclick="openTask()"><i class="bi bi-plus"></i>添加任务</button></div>
         </div>
-        <div class="table-wrap">
-          <table class="table table-hover">
-            <thead><tr><th>任务名</th><th>存储</th><th>路径</th><th>定时</th><th class="num">下次运行</th><th>操作</th></tr></thead>
-            <tbody id="taskRows"></tbody>
+        <div class="table-wrap task-table-wrap" tabindex="0" role="region" aria-label="任务管理">
+          <table class="table table-hover task-table" role="table" aria-label="任务管理">
+            <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">任务名</th><th role="columnheader" scope="col">存储</th><th role="columnheader" scope="col">路径</th><th role="columnheader" scope="col">定时</th><th role="columnheader" scope="col" class="num">下次运行</th><th role="columnheader" scope="col">操作</th></tr></thead>
+            <tbody role="rowgroup" id="taskRows"></tbody>
           </table>
         </div>
       </div>
       <div class="card">
         <div class="card-head"><h5 class="mb-0"><i class="bi bi-activity me-2 text-primary"></i>运行记录</h5></div>
-        <div class="table-wrap">
+        <div class="table-wrap" tabindex="0" role="region" aria-label="运行记录">
           <table class="table table-hover">
-            <thead><tr><th>任务</th><th>状态</th><th class="num">开始</th><th class="num">结束</th><th class="num">生成</th><th class="num">复制</th><th class="num">清理</th><th class="num">跳过</th><th>错误</th></tr></thead>
+            <thead><tr><th scope="col">任务</th><th scope="col">状态</th><th scope="col" class="num">开始</th><th scope="col" class="num">结束</th><th scope="col" class="num">生成</th><th scope="col" class="num">复制</th><th scope="col" class="num">清理</th><th scope="col" class="num">跳过</th><th scope="col">错误</th></tr></thead>
             <tbody id="statusRows" aria-live="polite"></tbody>
           </table>
         </div>
       </div>
       <div class="card">
         <div class="card-head"><h5 class="mb-0"><i class="bi bi-clock-history me-2 text-primary"></i>运行历史 <span class="text-muted small fw-normal">最近 50 次，持久化</span></h5></div>
-        <div class="table-wrap">
+        <div class="table-wrap" tabindex="0" role="region" aria-label="运行历史">
           <table class="table table-hover">
-            <thead><tr><th class="num">#</th><th>任务</th><th class="num">开始</th><th class="num">耗时</th><th>状态</th><th class="num">生成</th><th class="num">复制</th><th class="num">清理</th><th class="num">跳过</th><th>错误</th><th>操作</th></tr></thead>
+            <thead><tr><th scope="col" class="num">#</th><th scope="col">任务</th><th scope="col" class="num">开始</th><th scope="col" class="num">耗时</th><th scope="col">状态</th><th scope="col" class="num">生成</th><th scope="col" class="num">复制</th><th scope="col" class="num">清理</th><th scope="col" class="num">跳过</th><th scope="col">错误</th><th scope="col">操作</th></tr></thead>
             <tbody id="historyRows"></tbody>
           </table>
         </div>
@@ -166,9 +168,9 @@
           <h5 class="mb-0"><i class="bi bi-hdd-network me-2 text-primary"></i>存储管理</h5>
           <button class="btn btn-primary btn-sm" onclick="openStorage()"><i class="bi bi-plus"></i>添加存储</button>
         </div>
-        <div class="table-wrap">
+        <div class="table-wrap" tabindex="0" role="region" aria-label="存储管理">
           <table class="table table-hover">
-            <thead><tr><th>存储名</th><th>驱动</th><th>地址</th><th>操作</th></tr></thead>
+            <thead><tr><th scope="col">存储名</th><th scope="col">驱动</th><th scope="col">地址</th><th scope="col">操作</th></tr></thead>
             <tbody id="storageRows"></tbody>
           </table>
         </div>
@@ -184,7 +186,9 @@
         <div class="card-body">
           <div class="input-group mb-3">
             <span class="input-group-text"><i class="bi bi-hdd-network"></i></span>
-            <select id="browseStorage" class="form-select" style="max-width:200px" onchange="browseChangeStorage()"></select>
+            <label for="browseStorage" class="visually-hidden">存储</label>
+            <select id="browseStorage" class="form-select" onchange="browseChangeStorage()"></select>
+            <label for="browsePathInput" class="visually-hidden">路径（回车跳转）</label>
             <input type="text" class="form-control" id="browsePathInput" placeholder="/" spellcheck="false" title="路径（回车跳转）">
             <button class="btn btn-outline-secondary" type="button" title="强制刷新" onclick="loadBrowse(true)"><i class="bi bi-arrow-clockwise"></i></button>
             <button class="btn btn-outline-secondary border-start-0" type="button" title="复制路径" onclick="copyPath()"><i class="bi bi-clipboard"></i></button>
@@ -194,14 +198,15 @@
             <div class="flex-grow-1">
               <div class="input-group input-group-sm">
                 <span class="input-group-text border-dark bg-transparent"><i class="bi bi-search"></i></span>
+                <label for="browseFilter" class="visually-hidden">搜索当前目录</label>
                 <input type="text" class="form-control border-dark" id="browseFilter" placeholder="搜索当前目录...">
-                <button class="btn btn-danger" id="browseFilterClear" style="display:none" onclick="clearBrowseFilter()"><i class="bi bi-x"></i></button>
+                <button type="button" class="btn btn-danger" id="browseFilterClear" aria-label="清除搜索" style="display:none" onclick="clearBrowseFilter()"><i class="bi bi-x" aria-hidden="true"></i></button>
               </div>
             </div>
           </div>
-          <div class="table-responsive">
+          <div class="table-responsive" tabindex="0" role="region" aria-label="目录内容">
             <table class="table table-sm table-hover">
-              <thead><tr><th style="width:20rem">名称</th><th class="num" style="width:6rem">大小</th><th class="num" style="width:10rem">修改时间</th></tr></thead>
+              <thead><tr><th scope="col" style="width:20rem">名称</th><th scope="col" class="num" style="width:6rem">大小</th><th scope="col" class="num" style="width:10rem">修改时间</th></tr></thead>
               <tbody id="browseRows"></tbody>
             </table>
           </div>
@@ -222,9 +227,9 @@
     <div id="page-audit" style="display:none">
       <div class="card">
         <div class="card-head"><h5 class="mb-0"><i class="bi bi-journal-check me-2 text-primary"></i>审计日志 <span class="text-muted small fw-normal">登录 / 配置变更 / 运行操作 / Webhook</span></h5></div>
-        <div class="table-wrap">
+        <div class="table-wrap" tabindex="0" role="region" aria-label="审计日志">
           <table class="table table-hover">
-            <thead><tr><th class="num">时间</th><th>用户</th><th>动作</th><th>对象</th><th>详情</th></tr></thead>
+            <thead><tr><th scope="col" class="num">时间</th><th scope="col">用户</th><th scope="col">动作</th><th scope="col">对象</th><th scope="col">详情</th></tr></thead>
             <tbody id="auditRows"></tbody>
           </table>
         </div>
@@ -238,9 +243,9 @@
           <h5 class="mb-0"><i class="bi bi-broadcast me-2 text-primary"></i>Webhook 日志 <span class="text-muted small fw-normal">收到的通知 / 执行动作 / 结果</span></h5>
           <button class="btn btn-outline-secondary btn-sm" onclick="loadWebhookLogs()"><i class="bi bi-arrow-clockwise me-1"></i>刷新</button>
         </div>
-        <div class="table-wrap">
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Webhook 日志">
           <table class="table table-hover">
-            <thead><tr><th class="num">时间</th><th>类型</th><th>事件</th><th>目标</th><th>远端路径</th><th>结果</th><th>详情 / 原始通知</th></tr></thead>
+            <thead><tr><th scope="col" class="num">时间</th><th scope="col">类型</th><th scope="col">事件</th><th scope="col">目标</th><th scope="col">远端路径</th><th scope="col">结果</th><th scope="col">详情 / 原始通知</th></tr></thead>
             <tbody id="webhookLogRows"></tbody>
           </table>
         </div>

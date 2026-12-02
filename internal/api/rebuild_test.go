@@ -31,6 +31,7 @@ func TestOverwriteRebuildSTRMOnly(t *testing.T) {
 	for _, incremental := range []bool{true, false} {
 		t.Run(fmt.Sprintf("incremental=%v", incremental), func(t *testing.T) {
 			s, router, cfg := testAPI(t)
+			const remoteAsset = "remote asset with different bytes and size"
 			var mu sync.Mutex
 			downloads, childLists := 0, 0
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -38,7 +39,7 @@ func TestOverwriteRebuildSTRMOnly(t *testing.T) {
 					mu.Lock()
 					downloads++
 					mu.Unlock()
-					fmt.Fprint(w, "remote asset with different bytes and size")
+					fmt.Fprint(w, remoteAsset)
 					return
 				}
 				if r.Method != "POST" {
@@ -60,7 +61,7 @@ func TestOverwriteRebuildSTRMOnly(t *testing.T) {
 					mu.Unlock()
 					files = []map[string]any{{"name": "movie.mp4", "is_dir": false, "size": 100}}
 					for _, name := range []string{"movie.nfo", "poster.jpg", "movie.srt", "new.png"} {
-						files = append(files, map[string]any{"name": name, "is_dir": false, "size": 999})
+						files = append(files, map[string]any{"name": name, "is_dir": false, "size": len(remoteAsset)})
 					}
 				} else {
 					t.Errorf("unexpected remote path %q", body.Path)
@@ -176,10 +177,8 @@ func TestOverwriteRebuildSTRMOnly(t *testing.T) {
 			if normal.Error != "" || normal.Result.Copied != 4 {
 				t.Fatalf("normal copy behavior regressed: %+v %+v", normal, normal.Result)
 			}
-			if !incremental {
-				if _, err := os.Stat(filepath.Join(root, "orphan.strm")); !os.IsNotExist(err) {
-					t.Fatal("normal sync cleanup regressed", err)
-				}
+			if b, err := os.ReadFile(filepath.Join(root, "orphan.strm")); err != nil || string(b) != preserved["orphan.strm"] {
+				t.Fatalf("unowned STRM changed: %q %v", b, err)
 			}
 		})
 	}
@@ -259,11 +258,15 @@ func TestOverwriteFailureAndCancellationPreserveFiles(t *testing.T) {
 			}
 			waitRebuildRun(t, s)
 			result := s.mgr.Status()["task"]
-			if result.Error == "" || result.Result.Removed != 0 {
+			stopped := mode == "cancel"
+			if result.Stopped != stopped || (result.Error == "") != stopped || result.Result.Removed != 0 {
 				t.Fatalf("expected failed/stopped non-destructive run: %+v", result)
 			}
-			if mode == "cancel" && !strings.Contains(result.Error, "停止") {
-				t.Fatal(result.Error)
+			if stopped {
+				runs, err := s.db.TaskRuns("task", 1)
+				if err != nil || len(runs) != 1 || runs[0].Status != "stopped" {
+					t.Fatalf("persisted stopped run: %+v, %v", runs, err)
+				}
 			}
 			for rel, want := range contents {
 				b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))

@@ -3,6 +3,7 @@ package plugins
 
 import (
 	"context"
+	"maps"
 	"time"
 
 	"smartstrm/internal/config"
@@ -106,9 +107,7 @@ func MergeConfig(global, task map[string]config.PluginConfig) map[string]config.
 		if merged[k] == nil {
 			merged[k] = config.PluginConfig{}
 		}
-		for key, value := range config.ClonePlugins(map[string]config.PluginConfig{k: v})[k] {
-			merged[k][key] = value
-		}
+		maps.Copy(merged[k], config.ClonePlugins(map[string]config.PluginConfig{k: v})[k])
 	}
 	return merged
 }

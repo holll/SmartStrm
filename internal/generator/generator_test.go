@@ -29,6 +29,13 @@ func (m mockDriver) Rename(context.Context, string, string) error {
 }
 func (m mockDriver) Base() string { return m.base }
 
+type statMockDriver struct {
+	mockDriver
+	stat func(context.Context, string) (driver.File, error)
+}
+
+func (m statMockDriver) Stat(c context.Context, p string) (driver.File, error) { return m.stat(c, p) }
+
 func setup(t *testing.T) (*config.Config, *config.Task, *db.DB, string) {
 	t.Helper()
 	root := t.TempDir()
@@ -110,7 +117,12 @@ func TestFailedOrCancelledScanNeverCleans(t *testing.T) {
 func TestSyncMtimeDoesNotDeleteSkippedSubtree(t *testing.T) {
 	cfg, task, database, dir := setup(t)
 	put(t, filepath.Join(dir, "child", "movie.(mp4).strm"), "old")
-	put(t, filepath.Join(dir, "stale.strm"), "stale")
+	stale := mockDriver{base: "http://mock.invalid", list: func(context.Context, string) ([]driver.File, error) {
+		return []driver.File{{Name: "stale.mp4", Size: 100}}, nil
+	}}
+	if r := New(cfg, task, stale, database).Run(context.Background()); len(r.Errors) != 0 || r.Generated != 1 {
+		t.Fatal(r)
+	}
 	if _, err := database.LoadDirCacheNamespace(task.Name, New(cfg, task, mockDriver{}, database).cacheKey()); err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +137,12 @@ func TestSyncMtimeDoesNotDeleteSkippedSubtree(t *testing.T) {
 		}
 		return []driver.File{{Name: "movie.mp4", Size: 100}}, nil
 	}}
-	res := New(cfg, task, drv, database).Run(context.Background())
+	res := New(cfg, task, statMockDriver{mockDriver: drv, stat: func(_ context.Context, path string) (driver.File, error) {
+		if path != "/stale.mp4" {
+			t.Errorf("unexpected stat: %s", path)
+		}
+		return driver.File{}, driver.ErrNotFound
+	}}, database).Run(context.Background())
 	if len(res.Errors) != 0 {
 		t.Fatal(res.Errors)
 	}

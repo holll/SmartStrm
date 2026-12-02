@@ -1,6 +1,6 @@
 module smartstrm
 
-go 1.25.0
+go 1.27.4
 
 require (
 	github.com/gin-contrib/gzip v1.2.6

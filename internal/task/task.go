@@ -33,19 +33,26 @@ type LogLine struct {
 
 // logBufferMax 实时日志缓冲上限（环形）。生成器每目录一行 INFO，
 // 上限过小会挤出早期日志，导致落库的历史日志缺前半段
-const logBufferMax = 50000
+const (
+	logBufferMax  = 50000
+	logBatchSize  = 1000
+	logArchiveMax = 8192
+	logRetryDelay = 2 * time.Second
+)
 
 // LogBuffer 任务日志缓冲（环形，按任务隔离，支持 SSE 订阅者）
 type LogBuffer struct {
-	mu            sync.Mutex
-	lines         []LogLine
-	max           int
-	seq           int64
-	archive       []LogLine
-	persist       func([]LogLine) error
-	persistFailed bool
-	retain        bool
-	frozen        bool
+	mu           sync.Mutex
+	lines        []LogLine
+	max          int
+	seq          int64
+	archive      []LogLine
+	persist      func([]LogLine) error
+	persistDone  chan struct{}
+	persistRetry time.Time
+	archiveLost  int
+	retain       bool
+	frozen       bool
 
 	subs  map[int64]chan LogLine // SSE 订阅者：id → 增量行通道
 	subID int64
@@ -77,29 +84,29 @@ func (b *LogBuffer) Logf(level, format string, args ...any) {
 	if b == nil {
 		return
 	}
+	now := time.Now()
+	msg := fmt.Sprintf(format, args...)
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.frozen {
+		b.mu.Unlock()
 		return
 	}
 	b.seq++
-	line := LogLine{Seq: b.seq, Time: time.Now(), Level: level, Msg: fmt.Sprintf(format, args...)}
+	line := LogLine{Seq: b.seq, Time: now, Level: level, Msg: msg}
 	b.lines = append(b.lines, line)
 	if b.retain {
-		b.archive = append(b.archive, line)
-		if len(b.archive) >= 1000 && b.persist != nil && !b.persistFailed {
-			if err := b.persist(b.archive); err != nil {
-				b.persistFailed = true
-			} else {
-				b.archive = nil
-			}
+		if b.persist == nil || len(b.archive) < logArchiveMax {
+			b.archive = append(b.archive, line)
+		} else {
+			b.archiveLost++
 		}
 	}
 	if len(b.lines) > b.max {
-		b.lines = b.lines[len(b.lines)-b.max:]
+		b.lines[0] = LogLine{}
+		b.lines = b.lines[1:]
 	}
 	for id, ch := range b.subs {
-		// Overflow closes the subscription: SSE sends an explicit resync notice instead of silently dropping lines.
+		// A slow subscriber can reconnect with its own last received cursor.
 		select {
 		case ch <- line:
 		default:
@@ -107,6 +114,30 @@ func (b *LogBuffer) Logf(level, format string, args ...any) {
 			delete(b.subs, id)
 		}
 	}
+	if b.persist == nil || b.persistDone != nil || len(b.archive) < logBatchSize || now.Before(b.persistRetry) {
+		b.mu.Unlock()
+		return
+	}
+	b.persistDone = make(chan struct{})
+	// Owned by this writer until it finishes; cap prevents another append into the batch.
+	batch := b.archive[:logBatchSize:logBatchSize]
+	b.archive = b.archive[logBatchSize:]
+	b.mu.Unlock()
+
+	err := b.persist(batch)
+	b.mu.Lock()
+	if err == nil {
+		clear(batch)
+		b.persistRetry = time.Time{}
+	} else {
+		b.persistRetry = time.Now().Add(logRetryDelay)
+		keep := min(len(b.archive), logArchiveMax-len(batch))
+		b.archiveLost += len(b.archive) - keep
+		b.archive = append(batch, b.archive[:keep]...)
+	}
+	close(b.persistDone)
+	b.persistDone = nil
+	b.mu.Unlock()
 }
 
 // Subscribe 注册 SSE 订阅者，返回：
@@ -155,22 +186,32 @@ func (b *LogBuffer) History(from, to int64) []LogLine {
 // 若缓冲曾被 Reset（seq 重新从 0 计数）且请求的 seq 比当前最大还大，
 // 说明客户端持有的是上一轮的 seq，此时返回全部（模拟从新运行开始）
 func (b *LogBuffer) Since(seq int64) []LogLine {
+	lines, _ := b.SinceWithCursor(seq)
+	return lines
+}
+
+// SinceWithCursor returns logs and the matching cursor under a single lock.
+func (b *LogBuffer) SinceWithCursor(seq int64) ([]LogLine, int64) {
 	if b == nil {
-		return nil
+		return nil, 0
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.lines) == 0 {
-		return nil
-	}
 	if seq > b.seq {
-		return append([]LogLine(nil), b.lines...)
+		seq = 0
 	}
 	start := 0
 	for start < len(b.lines) && b.lines[start].Seq <= seq {
 		start++
 	}
-	return append([]LogLine(nil), b.lines[start:]...)
+	return append([]LogLine(nil), b.lines[start:]...), b.seq
+}
+
+// FinishedThrough distinguishes a completed stream from a dropped slow subscriber.
+func (b *LogBuffer) FinishedThrough(seq int64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.frozen && seq >= b.seq
 }
 
 // LastSeq 当前最大 seq
@@ -202,17 +243,22 @@ type Manager struct {
 	entryID    map[string]cron.EntryID // 任务名 → Cron 条目
 	scheduleMu sync.Mutex
 	mu         sync.Mutex
-	activeDirs map[string]string             // Snapshot output directory retained across configuration edits
-	running    map[string]bool               // 正在运行的任务
-	cancel     map[string]context.CancelFunc // 运行中任务的取消函数
-	results    map[string]*Result            // 最近一次运行结果
-	logs       map[string]*LogBuffer         // 任务日志缓冲
-	onState    func()                        // 状态变化回调（管理页轮询用）
+	activeDirs map[string]string     // Snapshot output directories reserved by runs and tools
+	running    map[string]*activeRun // 正在运行的任务
+	results    map[string]*Result    // 最近一次运行结果
+	logs       map[string]*LogBuffer // 任务日志缓冲
+	onState    func()                // 状态变化回调（管理页轮询用）
+}
+
+type activeRun struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // Result 任务运行状态
 type Result struct {
 	Running bool              `json:"running"`
+	Stopped bool              `json:"stopped,omitempty"`
 	Start   time.Time         `json:"start"`
 	End     time.Time         `json:"end"`
 	Result  *generator.Result `json:"result"`
@@ -227,8 +273,7 @@ func New(cfg *config.Config, database *db.DB) *Manager {
 		cron:       cron.New(cron.WithLocation(chinaTZ), cron.WithChain(cron.SkipIfStillRunning(cron.DefaultLogger))),
 		entryID:    map[string]cron.EntryID{},
 		activeDirs: map[string]string{},
-		running:    map[string]bool{},
-		cancel:     map[string]context.CancelFunc{},
+		running:    map[string]*activeRun{},
 		results:    map[string]*Result{},
 		logs:       map[string]*LogBuffer{},
 	}
@@ -292,9 +337,9 @@ func (m *Manager) RebuildSTRM(name string) error {
 
 func (m *Manager) runPrepared(name string, prepare func() error, options generator.RunOptions) error {
 	m.mu.Lock()
-	if m.running[name] {
+	if _, busy := m.activeDirs[name]; busy {
 		m.mu.Unlock()
-		return fmt.Errorf("任务 %s 正在运行中", name)
+		return fmt.Errorf("任务 %s 正在运行或使用工具", name)
 	}
 	cfg := m.cfg.Snapshot()
 	var selected *config.Task
@@ -362,8 +407,8 @@ func (m *Manager) runPrepared(name string, prepare func() error, options generat
 		}
 	}
 	logbuf := NewLogBuffer(logBufferMax)
-	logbuf.retain = true
 	if m.db != nil {
+		logbuf.retain = true
 		logbuf.persist = func(lines []LogLine) error { return persistRunLogs(m.db, runID, lines) }
 	}
 	if old := m.logs[name]; old != nil {
@@ -373,9 +418,9 @@ func (m *Manager) runPrepared(name string, prepare func() error, options generat
 	m.logs[name] = logbuf
 
 	ctx, cancel := context.WithCancel(context.Background())
+	run := &activeRun{cancel: cancel, done: make(chan struct{})}
 	m.activeDirs[name] = dir
-	m.running[name] = true
-	m.cancel[name] = cancel
+	m.running[name] = run
 	m.results[name] = &Result{Running: true, Start: time.Now()}
 	m.mu.Unlock()
 	m.notify()
@@ -387,9 +432,10 @@ func (m *Manager) runPrepared(name string, prepare func() error, options generat
 				r.Error = fmt.Sprintf("任务内部错误: %v", p)
 				logbuf.Logf("ERROR", "%s", r.Error)
 			}
-			stopped := ctx.Err() != nil
 			cancel()
-			logbuf.Logf("INFO", "任务 %s 运行完成", name)
+			if !r.Stopped {
+				logbuf.Logf("INFO", "任务 %s 运行完成", name)
+			}
 			lines := logbuf.Freeze()
 			if m.db != nil && runID > 0 {
 				if err := persistRunLogs(m.db, runID, lines); err != nil {
@@ -399,7 +445,7 @@ func (m *Manager) runPrepared(name string, prepare func() error, options generat
 				status := "success"
 				if r.Error != "" {
 					status = "error"
-				} else if stopped {
+				} else if r.Stopped {
 					status = "stopped"
 				}
 				counts := r.Result
@@ -414,10 +460,10 @@ func (m *Manager) runPrepared(name string, prepare func() error, options generat
 			// Publish idle only AFTER logs are frozen and database finalization has completed.
 			m.mu.Lock()
 			start := m.results[name].Start
-			delete(m.cancel, name)
+			delete(m.running, name)
 			delete(m.activeDirs, name)
-			m.running[name] = false
-			m.results[name] = &Result{Start: start, End: time.Now(), Result: r.Result, Error: r.Error}
+			m.results[name] = &Result{Start: start, End: time.Now(), Stopped: r.Stopped, Result: r.Result, Error: r.Error}
+			close(run.done)
 			m.mu.Unlock()
 			m.notify()
 		}()
@@ -428,29 +474,23 @@ func (m *Manager) runPrepared(name string, prepare func() error, options generat
 }
 
 // Stop 停止正在运行的任务（通过 context 取消，扫描中的网络请求一并中断）
-// 返回前等待任务收尾完成（running 清零），保证调用方刷新状态时已停止
+// 等待本次运行收尾；超过 5 秒则报告仍在收尾，不在调用线程中写运行日志。
 func (m *Manager) Stop(name string) error {
 	m.mu.Lock()
-	cancel, ok := m.cancel[name]
-	b := m.logs[name] // 锁内取引用，避免与 Log() 写 map 并发
-	if !ok {
-		m.mu.Unlock()
+	run := m.running[name]
+	m.mu.Unlock()
+	if run == nil {
 		return fmt.Errorf("任务 %s 未在运行", name)
 	}
-	m.mu.Unlock() // 先释放锁再取消，避免取消回调与任务收尾相互等待
-	cancel()
-	if b != nil {
-		b.Logf("WARN", "任务 %s 收到停止指令", name)
-	}
-	// 等待 goroutine 收尾（ctx 取消会立即中断网络请求，正常亚秒级完成）
-	deadline := time.Now().Add(5 * time.Second)
-	for m.IsRunning(name) && time.Now().Before(deadline) {
-		time.Sleep(50 * time.Millisecond)
-	}
-	if m.IsRunning(name) {
+	run.cancel()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-run.done:
+		return nil
+	case <-timer.C:
 		return fmt.Errorf("任务 %s 停止指令已发出，但仍在收尾", name)
 	}
-	return nil
 }
 
 // runTask 执行任务（内部）
@@ -503,7 +543,7 @@ func (m *Manager) runTaskConfigWithOptions(ctx context.Context, name string, log
 	gen.SetLogger(logbuf)
 	res.Result = gen.RunWithOptions(ctx, options)
 	if ctx.Err() != nil {
-		res.Error = "任务已停止"
+		res.Stopped = true
 		logbuf.Logf("WARN", "任务 %s 已停止", name)
 		return res
 	}
@@ -521,6 +561,7 @@ func (m *Manager) Log(name string) *LogBuffer {
 		return b
 	}
 	b := NewLogBuffer(logBufferMax)
+	b.Freeze() // No active run: serve an immediate terminal event.
 	m.logs[name] = b
 	return b
 }
@@ -564,7 +605,7 @@ func (m *Manager) Status() map[string]*Result {
 func (m *Manager) IsRunning(name string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.running[name]
+	return m.running[name] != nil
 }
 
 // SetOnState 设置状态变化回调
@@ -592,28 +633,42 @@ func (m *Manager) checkActiveDir(dir string) error {
 	return nil
 }
 
-// WithIdle serializes filesystem tools with Run/RunPrepared and each other.
+// WithIdle reserves the output tree without holding the manager lock during I/O.
 func (m *Manager) WithIdle(name string, fn func() error) error {
+	if err := m.reserveTool(name); err != nil {
+		return err
+	}
+	defer func() {
+		m.mu.Lock()
+		delete(m.activeDirs, name)
+		m.mu.Unlock()
+	}()
+	return fn()
+}
+
+func (m *Manager) reserveTool(name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.running[name] {
-		return fmt.Errorf("任务 %s 正在运行中", name)
+	if _, busy := m.activeDirs[name]; busy {
+		return fmt.Errorf("任务 %s 正在运行或使用工具", name)
 	}
 	cfg := m.cfg.Snapshot()
 	for _, t := range cfg.Tasks {
-		if t.Name == name {
-			if err := config.ValidateTask(cfg.STRM.SaveDir, t, cfg.Tasks, name); err != nil {
-				return err
-			}
-			dir, err := config.TaskDir(cfg.STRM.SaveDir, name)
-			if err != nil {
-				return err
-			}
-			if err := m.checkActiveDir(dir); err != nil {
-				return err
-			}
-			return fn()
+		if t.Name != name {
+			continue
 		}
+		if err := config.ValidateTask(cfg.STRM.SaveDir, t, cfg.Tasks, name); err != nil {
+			return err
+		}
+		dir, err := config.TaskDir(cfg.STRM.SaveDir, name)
+		if err != nil {
+			return err
+		}
+		if err := m.checkActiveDir(dir); err != nil {
+			return err
+		}
+		m.activeDirs[name] = dir
+		return nil
 	}
 	return fmt.Errorf("任务不存在")
 }
@@ -621,14 +676,23 @@ func (m *Manager) WithIdle(name string, fn func() error) error {
 // Freeze seals a run and returns all not-yet-persisted lines, independent of the live ring.
 func (b *LogBuffer) Freeze() []LogLine {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.frozen = true
 	for id, ch := range b.subs {
 		close(ch)
 		delete(b.subs, id)
 	}
-	lines := append([]LogLine(nil), b.archive...)
+	if done := b.persistDone; done != nil {
+		b.mu.Unlock()
+		<-done
+		b.mu.Lock()
+	}
+	defer b.mu.Unlock()
+	lines := b.archive
 	b.archive = nil
 	b.retain = false
+	if b.archiveLost > 0 {
+		lines = append(lines, LogLine{Time: time.Now(), Level: "WARN", Msg: fmt.Sprintf("日志归档持续写入失败或积压，已省略 %d 行", b.archiveLost)})
+		b.archiveLost = 0
+	}
 	return lines
 }

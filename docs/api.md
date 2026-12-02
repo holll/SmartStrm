@@ -159,7 +159,7 @@ token 缺失/过期：`401 {"error":"未登录"}`。过期 token 在每次请求
 立即运行（**异步**：立刻返回 `{"ok":true}`，任务在后台执行）。同名任务已在运行 → **409** `{"error":"任务正在运行中"}`。
 
 ### POST /api/tasks/stop?name={任务名}
-停止运行中任务（context 取消，扫描中的网络请求一并中断）。未在运行 → 409。
+取消本次运行及其网络请求，最多等待 5 秒收尾；完成后返回 `{"ok":true}`。任务未运行或取消已发出但仍在收尾时返回 409，客户端可继续查询状态。
 
 ### POST /api/tasks/run_all
 运行全部任务。有失败（如已在运行）时返回 409 `{"error":"a: 任务正在运行中; b: ..."}`，全部成功返回 `{"ok":true}`。
@@ -179,6 +179,7 @@ token 缺失/过期：`401 {"error":"未登录"}`。过期 token 在每次请求
 }
 ```
 - `result` 仅在运行结束后存在；正在运行时为 `null`/缺省
+- `stopped: true` 表示本次运行由取消结束；若还有持久化等独立错误，`error` 仍会报告错误
 - `next_run` 是该任务下次 Cron 触发时间；未运行过（无 result）的任务也有 `start/end` 零值
 
 ### GET /api/tasks/log?name={任务名}&after={seq}
@@ -195,7 +196,7 @@ token 缺失/过期：`401 {"error":"未登录"}`。过期 token 在每次请求
 `level` 取值为 INFO/WARN/ERROR 等；`seq` 单调递增，前端用 `after` 续传。
 
 ### GET /api/tasks/log/stream?name={任务名}&after={seq}
-任务日志 **SSE 流**（替代轮询）：连接建立先发 `(after, 快照]` 区间历史，再实时推送增量。事件格式见 [§10](#10-sse-协议)。框架会保持连接，业务侧不超时，**需跳过 gzip**（服务端已自动排除）。
+任务日志 **SSE 流**（替代轮询）：连接建立先发 `(after, 快照]` 区间内仍在缓冲中的历史，再实时推送增量；任务结束后关闭日志流。事件格式见 [§9](#9-sse-协议)。服务端已对该流排除 gzip。
 
 ### POST /api/tasks/strm_replace?name={任务名}
 批量替换该任务已生成 STRM 的内容（换域名/端口后无需重新生成）。
@@ -264,7 +265,7 @@ token 缺失/过期：`401 {"error":"未登录"}`。过期 token 在每次请求
     "storage": "115",
     "allowed_prefix": ["/115/FC2", "/115/AV"] } }
 ```
-响应 `{"ok":true}`。
+`strm_in_emby` 必须填写 Emby **自身看到**的绝对目录，可用 POSIX 路径、Windows 盘符路径或 UNC 路径（在 JSON 中写成 `"D:\\Media\\strm"` 或 `"\\\\server\\share\\strm"`）。`storage_path_map` 和 `allowed_prefix` 则始终使用 OpenList 的绝对 POSIX 路径，不受 SmartStrm 或 Emby 系统影响。白名单指定允许删除文件的目录，不应填写文件名。响应 `{"ok":true}`。
 
 ### POST /api/webhook/regenerate
 重新生成 webhook token（**旧地址立即失效**）。响应：
@@ -277,8 +278,8 @@ token 缺失/过期：`401 {"error":"未登录"}`。过期 token 在每次请求
 ```json
 [
   { "id": 1, "time": "2026-08-19T09:00:00+08:00", "kind": "emby", "event": "item.deleted",
-    "payload": "{\"Event\":...}", "action": "emby_delete", "target": "/data/.../ADN-468.strm",
-    "remote_path": "/115/FC2/A", "result": "ok", "detail": "已删除远端路径" }
+    "payload": "{\"Event\":...}", "action": "emby_delete", "target": "/data/.../ADN-468.(mkv).strm",
+    "remote_path": "/115/FC2/A/ADN-468.mkv", "result": "ok", "detail": "已删除远端文件" }
 ]
 ```
 字段：`kind`=emby/task；`action`=emby_delete / emby_delete_failed / task_trigger；`result`=ok / failed / skipped / partial。`payload` 入库截断 2048 字符。
@@ -340,7 +341,9 @@ event: line
 data: {"seq":40,"time":"2026-08-19T08:00:05+08:00","level":"INFO","msg":"扫描目录 /FC2"}
 
 ```
-- 连接建立先发 `(after, 快照]` 区间历史（`after` 查询参数，缺省 0），再实时推送增量行，顺序无丢失
+- 用最后收到的 `line.seq` 作为 `after`（缺省 0）。服务端先回放缓冲中的历史，再发实时日志。
+- `event: done` / `data: {}` 代表本次日志流正常结束，无需重连；打开下一次运行时可建立新连接。
+- `event: resync` 的 `{"reconnect":true}` 表示订阅跟不上，请用最后收到的序号重连；`{"truncated":true}` 表示有历史已经淘汰，后续从仍可读取的日志继续。附带 `"reset":true` 时应重置客户端游标。
 
 任务状态流（`/api/events/stream`）：
 ```
@@ -355,7 +358,7 @@ data: {}
 ### 连接生命周期
 - **鉴权**：与 REST 相同，请求头 `Authorization: Bearer {token}`；无效 token 会在后续登录检查/日志订阅中失效
 - **登出**：只断开该 token 的 SSE 连接；**改密**：断开全部 SSE 连接（旧会话立即失效）
-- 前端重连：断线后重连并传 `after` 续传日志；状态流重连即推首帧
+- 前端重连：日志流异常断线时传 `after` 续传；收到 `done` 不重连。状态流重连即推首帧。
 
 ---
 
@@ -381,18 +384,16 @@ data: {}
 Emby 删除同步。兼容旧地址 `/webhook/{token}`——统一入口按 body 含 `Event` 字段判定进入本流程。
 请求（Emby 通知）：
 ```json
-{ "Event": "item.deleted", "Item": { "Path": "/data/docker/smartstrm/strm/FC2/A/ADN-468.strm" } }
+{ "Event": "item.deleted", "Item": { "Path": "/data/docker/smartstrm/strm/FC2/A/ADN-468.(mkv).strm" } }
 ```
-处理流程（`internal/webhook/webhook.go`）：
-1. 未启用同步 → 200 `ignored: emby 删除同步未启用`
-2. 事件类型白名单：仅 `item.deleted` / `ItemDeleted` / `library.deleted`，否则 200 `ignored`
-3. `Item.Path` 前缀必须命中 `emby_sync.strm_in_emby`，否则 500（防任意路径）
-4. `.strm` 文件取父目录（统一按文件夹删除）
-5. 拼接 `storage_path_map + 相对路径` 得远端路径
-6. 白名单校验：远端路径必须命中 `allowed_prefix` 之一，否则 500（防误删）
-7. `driver.Remove(存储, 远端路径)`
+处理流程：
+1. 未启用同步 → 200 `ignored: emby 删除同步未启用`。
+2. 只处理 `item.deleted` / `ItemDeleted`；其他事件（包括 `library.deleted`）返回 200 `ignored`，不删除。物品路径缺失时记录跳过并返回 200 `ok`。
+3. `Item.Path` 必须是 `strm_in_emby` 下的文件。仅接受生成器默认的 `原名.(扩展名).strm` 文件名；无法从名称确认源文件的自定义或旧文件名不会触发删除。
+4. 保留源路径的相对目录，把文件名还原为 `原名.扩展名`，拼接到 `storage_path_map`。远端文件必须是 `allowed_prefix` 中某个目录的严格子路径。
+5. 刷新远端父目录，确认有唯一的精确名称匹配项，且不是目录；再查询该文件核对类型和名称。只有验证通过后才请求删除这一文件，**不会删除其父目录、同目录其他文件或整库**。扩展名大小写不一致、有歧义、文件不存在或类型无法确认时均不删除。
 
-响应：成功 200 `ok`；失败 500 `{"error":"..."}`。每次调用写 webhook_logs（含收到的完整通知/动作/远端路径/结果）与审计。
+响应：成功 200 `ok`；确认或删除失败返回 500 `{"error":"..."}`。处理结果写入 webhook_logs（含通知、动作、远端文件路径与结果）；实际执行成功或失败同时写入审计。
 
 ---
 
@@ -404,7 +405,7 @@ config 结构源码：`internal/config/config.go`（`STRMConfig` / `EmbyDeleteSy
 `{name, size, is_dir, modified}`（modified 为 OpenList 返回时间，兼容解析多格式）。
 
 ### 任务日志行（task.LogLine）
-`{seq, time, level, msg}`；内存环形缓冲上限 50000 行，按任务隔离，运行开始重置。
+`{seq, time, level, msg}`；内存缓冲上限 50000 行，按任务隔离。新运行清空旧缓冲内容，但同一进程内沿用该任务的序号游标。
 
 ### 运行统计（generator.Result）
 `{generated, copied, removed, skipped, skipped_dirs, list_failed, errors}`。

@@ -38,6 +38,10 @@ type Server struct {
 	mu       sync.Mutex
 	tokens   map[string]time.Time // token → 过期时间
 
+	// Serializes credential commits with session publication, independently of SSE and other API requests.
+	credentialMu    sync.Mutex
+	credentialEpoch uint64
+
 	sseID    int64
 	sseConns map[int64]sseConn // 活跃 SSE 日志流连接（登出/改密时强制断开）
 
@@ -365,6 +369,44 @@ func (s *Server) taskHistory(c *gin.Context) {
 
 // ============ 认证 ============
 
+func (s *Server) credentialVersion() uint64 {
+	s.credentialMu.Lock()
+	defer s.credentialMu.Unlock()
+	return s.credentialEpoch
+}
+
+// publishSession must not issue a token using a password check from an older epoch.
+func (s *Server) publishSession(epoch uint64, token string) bool {
+	s.credentialMu.Lock()
+	defer s.credentialMu.Unlock()
+	if epoch != s.credentialEpoch {
+		return false
+	}
+	s.mu.Lock()
+	s.tokens[token] = time.Now().Add(7 * 24 * time.Hour)
+	s.mu.Unlock()
+	return true
+}
+
+// commitPassword serializes concurrent password changes and blocks token publication
+// until the database update and session revocation have both completed.
+func (s *Server) commitPassword(epoch uint64, password string) (bool, error) {
+	s.credentialMu.Lock()
+	defer s.credentialMu.Unlock()
+	if epoch != s.credentialEpoch {
+		return false, nil
+	}
+	if err := s.db.SetAdmin("admin", password); err != nil {
+		return false, err
+	}
+	s.credentialEpoch++
+	s.mu.Lock()
+	clear(s.tokens)
+	s.mu.Unlock()
+	s.dropSSE("")
+	return true, nil
+}
+
 func (s *Server) login(c *gin.Context) {
 	s.mu.Lock()
 	now := time.Now()
@@ -403,6 +445,7 @@ func (s *Server) login(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "账号或密码错误"})
 		return
 	}
+	epoch := s.credentialVersion()
 	if s.db == nil || !s.db.VerifyPassword(req.Password) {
 		s.audit("admin", "login_failed", clientIP, "")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "账号或密码错误"})
@@ -411,9 +454,10 @@ func (s *Server) login(c *gin.Context) {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
 	token := hex.EncodeToString(b)
-	s.mu.Lock()
-	s.tokens[token] = time.Now().Add(7 * 24 * time.Hour)
-	s.mu.Unlock()
+	if !s.publishSession(epoch, token) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "密码已变更，请重新登录"})
+		return
+	}
 	s.audit("admin", "login", "", "")
 	c.JSON(http.StatusOK, gin.H{"token": token})
 }
@@ -432,19 +476,20 @@ func (s *Server) changePassword(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "新密码至少 6 位"})
 		return
 	}
+	epoch := s.credentialVersion()
 	if s.db == nil || !s.db.VerifyPassword(req.OldPassword) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "旧密码错误"})
 		return
 	}
-	if err := s.db.SetAdmin("admin", req.NewPassword); err != nil {
+	changed, err := s.commitPassword(epoch, req.NewPassword)
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	s.mu.Lock()
-	s.tokens = map[string]time.Time{}
-	s.mu.Unlock()
-	// 密码已变更：断开全部 SSE 连接，旧会话立即失效
-	s.dropSSE("")
+	if !changed {
+		c.JSON(http.StatusConflict, gin.H{"error": "密码已由其他请求变更，请重新登录"})
+		return
+	}
 	s.audit("admin", "password_change", "", "")
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
@@ -885,9 +930,9 @@ func (s *Server) taskLog(c *gin.Context) {
 	name := taskName(c)
 	after, _ := strconv.ParseInt(c.Query("after"), 10, 64)
 	logbuf := s.mgr.Log(name)
-	lines := logbuf.Since(after)
+	lines, cursor := logbuf.SinceWithCursor(after)
 	c.JSON(http.StatusOK, gin.H{
-		"after": logbuf.LastSeq(),
+		"after": cursor,
 		"lines": lines,
 	})
 }
@@ -938,12 +983,22 @@ func (s *Server) taskLogStream(c *gin.Context) {
 	defer expiry.Stop()
 
 	// Explicit resynchronization notices cover ring truncation and stale cursors.
+	stale := after > snapSeq
+	if stale {
+		after = 0
+	}
 	history := logbuf.History(after, snapSeq)
-	if after > snapSeq || (len(history) > 0 && history[0].Seq > after+1) {
+	if stale {
+		_, _ = fmt.Fprint(c.Writer, "event: resync\ndata: {\"truncated\":true,\"reset\":true}\n\n")
+	} else if len(history) > 0 && history[0].Seq > after+1 {
 		_, _ = fmt.Fprint(c.Writer, "event: resync\ndata: {\"truncated\":true}\n\n")
 	}
-	// 初始同步：订阅时刻之前的存量日志
+	// An explicit marker covers any snapshot gap; future events start after snapSeq.
+	last := snapSeq
 	for _, l := range history {
+		if sseCtx.Err() != nil {
+			return
+		}
 		writeSSELine(c.Writer, l)
 	}
 	flusher.Flush()
@@ -957,11 +1012,16 @@ func (s *Server) taskLogStream(c *gin.Context) {
 			return
 		case line, ok := <-ch:
 			if !ok {
-				_, _ = fmt.Fprint(c.Writer, "event: resync\ndata: {\"reconnect\":true}\n\n")
+				if logbuf.FinishedThrough(last) {
+					_, _ = fmt.Fprint(c.Writer, "event: done\ndata: {}\n\n")
+				} else {
+					_, _ = fmt.Fprint(c.Writer, "event: resync\ndata: {\"reconnect\":true}\n\n")
+				}
 				flusher.Flush()
 				return
 			}
 			writeSSELine(c.Writer, line)
+			last = line.Seq
 			flusher.Flush()
 		}
 	}
@@ -988,6 +1048,7 @@ func (s *Server) taskStatus(c *gin.Context) {
 	next := s.mgr.NextRuns()
 	type view struct {
 		Running bool             `json:"running"`
+		Stopped bool             `json:"stopped,omitempty"`
 		Start   time.Time        `json:"start"`
 		End     time.Time        `json:"end"`
 		Result  *json.RawMessage `json:"result,omitempty"`
@@ -996,7 +1057,7 @@ func (s *Server) taskStatus(c *gin.Context) {
 	}
 	out := map[string]view{}
 	for name, st := range status {
-		v := view{Running: st.Running, Start: st.Start, End: st.End, Error: st.Error}
+		v := view{Running: st.Running, Stopped: st.Stopped, Start: st.Start, End: st.End, Error: st.Error}
 		if st.Result != nil {
 			b, _ := json.Marshal(st.Result)
 			rm := json.RawMessage(b)

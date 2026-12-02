@@ -364,7 +364,7 @@ function copyPath() {
 }
 
 function fmtSize(n) {
-  if (!n && n !== 0) return '-';
+  if (!Number.isFinite(n) || n < 0) return '-';
   if (n < 1024) return n + ' B';
   const units = ['KB','MB','GB','TB'];
   let i = -1;
@@ -381,24 +381,45 @@ function fmtBrowseTime(iso) {
   return `${d.getFullYear()}/${d.getMonth()+1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+const DIALOG_STACK = [];
+function syncDialogs() {
+  const top = DIALOG_STACK.at(-1);
+  document.getElementById('app').inert = !!top;
+  document.body?.classList.toggle('dialog-open', !!top);
+  DIALOG_STACK.forEach((dlg, i) => {
+    dlg.inert = dlg !== top;
+    dlg.style.zIndex = String(2000 + i);
+  });
+}
 function openDialog(id) {
   const dlg = document.getElementById(id);
+  if (DIALOG_STACK.includes(dlg)) return;
+  closeSidebar();
+  dlg._lastFocus = document.activeElement;
   dlg.classList.add('show');
   dlg.setAttribute('tabindex','-1');
-  dlg._lastFocus = document.activeElement;
-  // 焦点圈定在对话框内（跳过禁用与隐藏元素）
-  const first = focusableElements(dlg)[0];
-  if (first) first.focus();
+  DIALOG_STACK.push(dlg);
+  syncDialogs();
+  (focusableElements(dlg)[0] || dlg).focus();
   dlg.addEventListener('keydown', trapKey);
 }
 function closeDialog(id) {
   if (id === 'taskLogModal') cleanupLogModal();
   if (id === 'taskDialog') ++TASK_EDIT_REQUEST;
   const dlg = document.getElementById(id);
-  if (!dlg) return;
+  const i = DIALOG_STACK.indexOf(dlg);
+  if (i < 0) return;
+  DIALOG_STACK.splice(i, 1);
   dlg.classList.remove('show');
   dlg.removeEventListener('keydown', trapKey);
-  if (dlg._lastFocus) dlg._lastFocus.focus();
+  dlg.inert = false;
+  syncDialogs();
+  const top = DIALOG_STACK.at(-1);
+  if (i === DIALOG_STACK.length) {
+    if (dlg._lastFocus && (!top || top.contains(dlg._lastFocus))) dlg._lastFocus.focus();
+    else if (top) (focusableElements(top)[0] || top).focus();
+  }
+  dlg._lastFocus = null;
 }
 function trapKey(e) {
   if (e.key === 'Escape') { if(e.currentTarget.id==='sidebar') closeSidebar(); else closeDialog(e.currentTarget.id); return; }
@@ -453,7 +474,7 @@ async function loadOverview() {
         const err = st.error || '';
         return `<tr${isRunning ? ' class="row-running"' : ''}>
           <td>${isRunning ? '<span class="status-dot run" aria-hidden="true"></span>' : ''}<a style="cursor:pointer" onclick="selectLog('${jsAttr(x.name)}')">${esc(x.name)}</a></td>
-          <td>${isRunning ? '<span class="tag on run">运行中</span>' : (err ? '<span class="tag off">失败</span>' : (fmtTime(st.start) !== '-' ? '<span class="tag on">就绪</span>' : '<span class="tag pending">未运行</span>'))}</td>
+          <td>${taskStatusTag(st, isRunning, '就绪')}</td>
           <td class="num">${fmtTime(st.start)}</td>
           <td class="num">${fmtTime(st.end)}</td>
           <td class="num">${st.result ? st.result.generated : '-'}</td>
@@ -493,31 +514,41 @@ async function loadTasks() {
   TASKS = tasks;
   const rows = document.getElementById('taskRows');
   if (!TASKS.length) {
-    if (!STORAGES.length) {
-      rows.innerHTML = '<tr><td colspan="6" class="empty">还没有存储，<a class="text-decoration-none" onclick="showPage(\'storages\');openStorage()">先去添加 <i class="bi bi-arrow-right"></i></a></td></tr>';
-    } else {
-      rows.innerHTML = '<tr><td colspan="6" class="empty">还没有任务，<a class="text-decoration-none" onclick="openTask()">添加 <i class="bi bi-arrow-right"></i></a></td></tr>';
-    }
+    const action = !STORAGES.length
+      ? `还没有存储，<button type="button" class="table-link" onclick="showPage('storages');openStorage()">先去添加</button>`
+      : `还没有任务，<button type="button" class="table-link" onclick="openTask()">添加</button>`;
+    rows.innerHTML = `<tr role="row"><td role="cell" colspan="6" class="empty">${action}</td></tr>`;
     loadStatus();
     return;
   }
-  rows.innerHTML = TASKS.map(t => `<tr${t.running ? ' class="row-running"' : ''}>
-    <td>${esc(t.name)}</td>
-    <td><a style="cursor:pointer;color:var(--primary);text-decoration:none" onclick="gotoBrowse('${jsAttr(t.storage)}','')">${esc(t.storage)}</a></td>
-    <td class="mono"><a style="cursor:pointer;color:var(--primary);text-decoration:none" onclick="gotoBrowse('${jsAttr(t.storage)}','${jsAttr(t.storage_path)}')">${esc(t.storage_path)}</a></td>
-    <td class="mono">${esc(t.crontab || '未设置')}</td>
-    <td class="num">${t.running ? '<span class="tip" style="color:var(--amber)">进行中</span>' : fmtRel(t.next_run)}</td>
-    <td><div class="btn-group-sm">
-      ${t.running
-        ? `<button class="btn btn-outline-danger" title="停止" onclick="stopTask('${jsAttr(t.name)}')"><i class="bi bi-stop-fill"></i></button>`
-        : `<button class="btn btn-outline-primary" title="运行" onclick="runTask('${jsAttr(t.name)}')"><i class="bi bi-play-fill"></i></button>`}
-      <button class="btn btn-outline-secondary" title="编辑" onclick="openTask('${jsAttr(t.name)}')"><i class="bi bi-pencil"></i></button>
-      <button class="btn btn-outline-secondary" title="替换" onclick="strmReplace('${jsAttr(t.name)}')"><i class="bi bi-arrow-repeat"></i></button>
-      <button class="btn btn-outline-info" title="查看日志" onclick="selectLog('${jsAttr(t.name)}')"><i class="bi bi-journal-text"></i></button>
-      <button class="btn btn-outline-danger" title="删除" onclick="delTask('${jsAttr(t.name)}')"><i class="bi bi-trash"></i></button>
-    </div></td></tr>`).join('');
+  rows.innerHTML = TASKS.map(t => {
+    const name = esc(t.name), arg = jsAttr(t.name);
+    const action = (label, fn, icon, color) => `<button type="button" class="btn btn-outline-${color}" title="${label}" aria-label="${label}：${name}" onclick="${fn}('${arg}')"><i class="bi ${icon}" aria-hidden="true"></i></button>`;
+    const label = text => `<span class="task-cell-label" aria-hidden="true">${text}</span>`;
+    return `<tr role="row"${t.running ? ' class="row-running"' : ''}>
+      <th scope="row" role="rowheader" class="task-name">${name}</th>
+      <td role="cell">${label('存储')}<button type="button" class="table-link" onclick="gotoBrowse('${jsAttr(t.storage)}','')">${esc(t.storage)}</button></td>
+      <td role="cell" class="mono">${label('路径')}<button type="button" class="table-link" onclick="gotoBrowse('${jsAttr(t.storage)}','${jsAttr(t.storage_path)}')">${esc(t.storage_path)}</button></td>
+      <td role="cell" class="mono">${label('定时')}${esc(t.crontab || '未设置')}</td>
+      <td role="cell" class="num">${label('下次运行')}${t.running ? '<span class="tip" style="color:var(--amber)">进行中</span>' : fmtRel(t.next_run)}</td>
+      <td role="cell" class="task-actions"><div class="btn-group-sm" role="group" aria-label="任务操作：${name}">
+        ${t.running ? action('停止', 'stopTask', 'bi-stop-fill', 'danger') : action('运行', 'runTask', 'bi-play-fill', 'primary')}
+        ${action('编辑', 'openTask', 'bi-pencil', 'secondary')}
+        ${action('替换', 'strmReplace', 'bi-arrow-repeat', 'secondary')}
+        ${action('查看日志', 'selectLog', 'bi-journal-text', 'info')}
+        ${action('删除', 'delTask', 'bi-trash', 'danger')}
+      </div></td>
+    </tr>`;
+  }).join('');
   loadStatus();
   loadHistory();
+}
+
+function taskStatusTag(status, running, completed) {
+  if (running) return '<span class="tag on run">运行中</span>';
+  if (status.error) return '<span class="tag off">失败</span>';
+  if (status.stopped) return '<span class="tag pending">已停止</span>';
+  return fmtTime(status.start) !== '-' ? '<span class="tag on">'+completed+'</span>' : '<span class="tag pending">未运行</span>';
 }
 
 let STATUS_REQUEST = 0;
@@ -531,7 +562,7 @@ async function loadStatus() {
     if (!entries.length) { rows.innerHTML = '<tr><td colspan="9" class="empty">暂无运行记录</td></tr>'; return; }
     rows.innerHTML = entries.map(([name,s]) => `<tr>
       <td><a style="cursor:pointer;color:var(--primary);text-decoration:none" onclick="selectLog('${jsAttr(name)}')">${esc(name)}</a></td>
-      <td>${s.running ? '<span class="tag on run">运行中</span>' : (s.error ? '<span class="tag off">失败</span>' : (fmtTime(s.start) !== '-' ? '<span class="tag on">完成</span>' : '<span class="tag pending">未运行</span>'))}</td>
+      <td>${taskStatusTag(s, s.running, '完成')}</td>
       <td class="num">${fmtTime(s.start)}</td>
       <td class="num">${fmtTime(s.end)}</td>
       <td class="num">${s.result ? s.result.generated : '-'}</td>
@@ -559,15 +590,17 @@ function selectLog(name) {
   startLogStream(name);
 }
 
-// SSE 实时日志流：连接建立时拉全量历史，随后增量推送（毫秒级实时）
-function startLogStream(name) {
+// 首次打开读取历史，意外断线按最后收到的游标续传。
+function startLogStream(name, after = 0, reconnect = false) {
   closeLogStream();
   const ctrl = new AbortController();
   LOG_STREAM_CTRL = ctrl;
   const box = document.getElementById('taskLog');
-  logReset();
-  box.textContent = '';
-  fetch('/api/tasks/log/stream?name='+encodeURIComponent(name)+'&after=0', {
+  if (!reconnect) {
+    logReset();
+    box.textContent = '';
+  }
+  fetch('/api/tasks/log/stream?name='+encodeURIComponent(name)+'&after='+encodeURIComponent(after), {
     headers: { 'Authorization': 'Bearer ' + TOKEN },
     signal: ctrl.signal
   }).then(async resp => {
@@ -589,22 +622,33 @@ function startLogStream(name) {
         const frame = buf.slice(0, idx);
         buf = buf.slice(idx + 2);
         const m = frame.match(/^event: (\w+)\ndata: (.+)$/m);
-        if (m && m[1] === 'resync') { logAppend(box, '【提示】日志已发生截断或连接需要重新同步；正在重连，完整日志请查看运行历史。'); }
-        if (m && m[1] === 'line') {
+        if (!m) continue;
+        // abort 异步生效，已缓冲的事件不会串写到另一个任务。
+        if (LOG_TASK !== name || LOG_STREAM_CTRL !== ctrl || ctrl.signal.aborted) return;
+        if (m[1] === 'done') { await reader.cancel?.().catch(() => {}); return; }
+        if (m[1] === 'resync') {
+          let status;
+          try { status = JSON.parse(m[2]); } catch { continue; }
+          if (status.reset) { after = 0; logReset(); }
+          if (status.truncated) logAppend(box, '【提示】实时日志已发生截断，完整日志请查看运行历史。');
+        }
+        if (m[1] === 'line') {
           try {
-            // abort 异步生效，已缓冲的行仍会到达：查看对象已切换时丢弃，防串写
-            if (LOG_TASK !== name || LOG_STREAM_CTRL !== ctrl || ctrl.signal.aborted) return;
             const l = JSON.parse(m[2]);
+            if (Number.isSafeInteger(l.seq)) {
+              if (l.seq <= after) continue;
+              after = l.seq;
+            }
             logAppend(box, formatLogLine(l));
-          } catch(err) { /* 忽略解析失败的行 */ }
+          } catch { /* 忽略解析失败的行 */ }
         }
       }
     }
   }).catch(e => {
-    // 连接断开（任务结束/网络抖动）：弹窗仍打开且任务未切换时自动重连
+    // 仅异常断开重连；done 正常结束，不重新下载历史。
     if (e.name !== 'AbortError' && LOG_STREAM_CTRL === ctrl && !ctrl.signal.aborted && LOG_TASK === name &&
         document.getElementById('taskLogModal').classList.contains('show')) {
-      LOG_RETRY = setTimeout(() => { if (LOG_STREAM_CTRL === ctrl && !ctrl.signal.aborted && LOG_TASK === name) startLogStream(name); }, 2000);
+      LOG_RETRY = setTimeout(() => { if (LOG_STREAM_CTRL === ctrl && !ctrl.signal.aborted && LOG_TASK === name) startLogStream(name, after, true); }, 2000);
     }
   });
 }
@@ -1238,6 +1282,7 @@ function syncSidebar() {
  toggle.setAttribute('aria-expanded', String(open));
  toggle.setAttribute('aria-label', open ? '关闭菜单' : '打开菜单');
  const main=document.querySelector('.main-content'); if(main) main.inert=open;
+ const mobileHeader=document.getElementById('mobileHeader'); if(mobileHeader) mobileHeader.inert=open;
  if(open) { sidebar.setAttribute('role','dialog'); sidebar.setAttribute('aria-modal','true'); sidebar.addEventListener('keydown',trapKey); }
  else { sidebar.removeAttribute('role'); sidebar.removeAttribute('aria-modal'); sidebar.removeEventListener('keydown',trapKey); }
 }
@@ -1322,14 +1367,14 @@ function renderBrowseFiles() {
     const shown = filter ? files.filter(f => f.name.toLowerCase().includes(filter)) : files;
     const crumbs = [];
     if (BROWSE.path !== '/') {
-      crumbs.push(`<tr class="cursor-pointer" onclick="browseNav('..')"><td><i class="me-2 bi bi-folder-fill text-warning"></i>..</td><td></td><td></td></tr>`);
+      crumbs.push(`<tr><td><button type="button" class="table-link directory-link" onclick="browseNav('..')"><i class="bi bi-folder-fill text-warning" aria-hidden="true"></i><span>上一级目录</span></button></td><td></td><td></td></tr>`);
     }
     if (!shown.length && !crumbs.length) {
       rows.innerHTML = '<tr><td colspan="3" class="empty">空目录</td></tr>';
     } else {
       rows.innerHTML = crumbs.concat(shown.map(f => `<tr>
-        <td class="cursor-pointer">${f.is_dir
-          ? '<div class="d-flex align-items-center"><div class="file-icon me-2"><i class="bi bi-folder-fill text-warning"></i></div><span class="text-break" onclick="browseNav(\''+jsAttr(f.name)+'\')">'+esc(f.name)+'</span></div>'
+        <td>${f.is_dir
+          ? `<button type="button" class="table-link directory-link" onclick="browseNav('${jsAttr(f.name)}')"><i class="bi bi-folder-fill text-warning" aria-hidden="true"></i><span>${esc(f.name)}</span></button>`
           : '<div class="d-flex align-items-center"><div class="file-icon me-2"><i class="bi bi-file-earmark text-muted"></i></div><span class="text-break">'+esc(f.name)+'</span></div>'}</td>
         <td class="num">${f.is_dir ? '-' : fmtSize(f.size)}</td>
         <td class="num">${fmtBrowseTime(f.modified)}</td></tr>`).join('')).join('');

@@ -1,7 +1,6 @@
 package driver
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,25 +9,36 @@ import (
 	"time"
 )
 
-// openlistTestServer 返回一个记录请求 body、按 path 分发且固定返回 code=200 的假 OpenList 服务
-func openlistTestServer(t *testing.T, bodies map[string][]byte) *httptest.Server {
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
+// openListWithTestHandler 使用内存网络和独立限速器，避免依赖端口或真实限速等待。
+func openListWithTestHandler(t *testing.T, token string, handler http.HandlerFunc) *OpenList {
+	t.Helper()
+	srv := httptest.NewTestServer(t, handler)
+	client := srv.Client() // 内存服务器在首次 Client 调用时初始化 URL。
+	return &OpenList{base: srv.URL, token: token, client: client, limiter: &rateLimiter{}}
+}
+
+// openListRecordingRequests 按路径记录请求体，并固定返回 code=200。
+func openListRecordingRequests(t *testing.T, bodies map[string][]byte) *OpenList {
+	t.Helper()
+	return openListWithTestHandler(t, "token", func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("读取 %s 请求体: %v", r.URL.Path, err)
+			http.Error(w, "failed to read request", http.StatusBadRequest)
+			return
+		}
 		bodies[r.URL.Path] = b
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"code":200,"message":"success","data":null}`))
-	}))
+	})
 }
 
 // TestOpenListRemoveBody 验证 /api/fs/remove 请求体为 {"dir", "names"} 对象，
 // 防止回归为路径数组导致 "Empty file names"
 func TestOpenListRemoveBody(t *testing.T) {
 	bodies := map[string][]byte{}
-	srv := openlistTestServer(t, bodies)
-	defer srv.Close()
-
-	o := NewOpenList(srv.URL, "token")
-	if err := o.Remove(context.Background(), "/115/AV/M/MIDA-590"); err != nil {
+	o := openListRecordingRequests(t, bodies)
+	if err := o.Remove(t.Context(), "/115/AV/M/MIDA-590"); err != nil {
 		t.Fatalf("Remove 失败: %v", err)
 	}
 	var body map[string]any
@@ -47,17 +57,16 @@ func TestOpenListRemoveBody(t *testing.T) {
 // TestOpenListMkdirMove 验证 mkdir / move 请求体格式
 func TestOpenListMkdirMove(t *testing.T) {
 	bodies := map[string][]byte{}
-	srv := openlistTestServer(t, bodies)
-	defer srv.Close()
-
-	o := NewOpenList(srv.URL, "token")
-	ctx := context.Background()
+	o := openListRecordingRequests(t, bodies)
+	ctx := t.Context()
 
 	if err := o.Mkdir(ctx, "/115/AV/M/MIDA-590"); err != nil {
 		t.Fatalf("Mkdir 失败: %v", err)
 	}
 	var mk map[string]any
-	_ = json.Unmarshal(bodies["/api/fs/mkdir"], &mk)
+	if err := json.Unmarshal(bodies["/api/fs/mkdir"], &mk); err != nil {
+		t.Fatalf("mkdir 请求体解析失败: %v", err)
+	}
 	if mk["path"] != "/115/AV/M/MIDA-590" {
 		t.Fatalf("mkdir path 错误: %v", mk["path"])
 	}
@@ -66,7 +75,9 @@ func TestOpenListMkdirMove(t *testing.T) {
 		t.Fatalf("Move 失败: %v", err)
 	}
 	var mv map[string]any
-	_ = json.Unmarshal(bodies["/api/fs/move"], &mv)
+	if err := json.Unmarshal(bodies["/api/fs/move"], &mv); err != nil {
+		t.Fatalf("move 请求体解析失败: %v", err)
+	}
 	if mv["src_dir"] != "/115/AV/M" || mv["dst_dir"] != "/115/AV/T" {
 		t.Fatalf("move 目录错误: %v", mv)
 	}

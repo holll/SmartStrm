@@ -37,7 +37,7 @@ function harness({mobile=false}={}) {
   const attrs={}, children=[];
    const el={id,attrs,children,tagName:'INPUT',tabIndex:0,isConnected:true,hidden:false,visibility:'visible',inert:false,value:'',checked:false,disabled:false,textContent:'',innerHTML:'',options:[],dataset:{},style:{},listeners,
    classList:{add:c=>classes.add(c),remove:c=>classes.delete(c),contains:c=>classes.has(c),toggle(c,on){if(on===undefined)on=!classes.has(c);on?classes.add(c):classes.delete(c);return on;}},
-   addEventListener(k,fn){listeners[k]=fn;},removeEventListener(k){delete listeners[k];},focus(){document.activeElement=this;},querySelector(){return null;},querySelectorAll(q){this.lastSelector=q;return children;},setAttribute(k,v){attrs[k]=String(v);},removeAttribute(k){delete attrs[k];},matches(q){return q===':disabled' && this.disabled;},closest(){return this.hidden||this.inert||this.attrs['aria-hidden']==='true'?this:null;},getClientRects(){return this.hidden?[]:[{}];},appendChild(){},remove(){}};
+   addEventListener(k,fn){listeners[k]=fn;},removeEventListener(k){delete listeners[k];},contains(child){return child===this || children.includes(child);},focus(){document.activeElement=this;},querySelector(){return null;},querySelectorAll(q){this.lastSelector=q;return children;},setAttribute(k,v){attrs[k]=String(v);},removeAttribute(k){delete attrs[k];},matches(q){return q===':disabled' && this.disabled;},closest(){return this.hidden||this.inert||this.attrs['aria-hidden']==='true'?this:null;},getClientRects(){return this.hidden?[]:[{}];},appendChild(){},remove(){}};
   nodes.set(id,el);return el;
  }
  const dialogs=['taskLogModal','taskDialog','storageDialog','taskToolsModal','taskPluginModal'].map(element);const modal=dialogs[0];
@@ -223,7 +223,35 @@ test('SSE resynchronization events produce explicit visible truncation warnings'
  const h=harness();let delivered=false;
  h.context.fetch=async()=>({ok:true,body:{getReader:()=>({read:async()=>{if(delivered)return {done:true};delivered=true;return {done:false,value:new TextEncoder().encode('event: resync\ndata: {"truncated":true}\n\n')};}})}});
  h.run("selectLog('task')");await tick();
- assert.match(h.run('LOG_LINES.join("\\n")'),/日志已发生截断或连接需要重新同步/);assert.equal(h.timers.size,1);h.run('closeLogModal()');
+ assert.match(h.run('LOG_LINES.join("\\n")'),/实时日志已发生截断/);assert.equal(h.timers.size,1);h.run('closeLogModal()');
+});
+
+test('log SSE reconnects from the last line and stops when the server signals done',async()=>{
+ const h=harness(),urls=[];
+ h.context.fetch=async url=>{
+  urls.push(url);
+  const frames=urls.length===1
+   ? 'event: line\ndata: {"seq":7,"msg":"first"}\n\n'
+   : 'event: line\ndata: {"seq":7,"msg":"duplicate"}\n\nevent: line\ndata: {"seq":8,"msg":"second"}\n\nevent: done\ndata: {}\n\n';
+  let delivered=false;
+  return {ok:true,body:{getReader:()=>({cancel:async()=>{},read:async()=>{
+   if(delivered)return {done:true};delivered=true;return {done:false,value:new TextEncoder().encode(frames)};
+  }})}};
+ };
+ h.run("selectLog('task')");await tick();
+ assert.match(urls[0],/&after=0$/);assert.equal(h.timers.size,1);
+ const retry=[...h.timers.values()][0];h.timers.clear();retry.f();await tick();
+ assert.match(urls[1],/&after=7$/);assert.equal(h.timers.size,0);
+ const text=h.run('LOG_LINES.join("\\n")');assert.match(text,/first[\s\S]*second/);assert.doesNotMatch(text,/duplicate/);
+});
+
+test('nested dialogs keep the app inert and restore the underlying trigger',()=>{
+ const h=harness(),app=h.element('app'),root=h.element('taskDialog'),tools=h.element('taskToolsModal');
+ const opener=h.element('editorLink'),link=h.element('toolsLink');root.children.push(link);h.document.activeElement=opener;
+ h.run("openDialog('taskDialog'); openDialog('taskToolsModal')");
+ assert.equal(app.inert,true);assert.equal(root.inert,true);assert.equal(h.document.activeElement,tools);
+ h.run("closeDialog('taskToolsModal')");assert.equal(app.inert,true);assert.equal(root.inert,false);assert.equal(h.document.activeElement,link);
+ h.run("closeDialog('taskDialog')");assert.equal(app.inert,false);assert.equal(h.document.activeElement,opener);
 });
 
 test('mobile drawer isolates background, traps focus, supports Escape and restores trigger focus',()=>{

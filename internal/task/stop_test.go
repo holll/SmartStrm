@@ -23,7 +23,7 @@ func TestStopThenRunningFlag(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			if req.Page == 1 {
 				var content []map[string]any
-				for i := 0; i < 200; i++ {
+				for i := range 200 {
 					content = append(content, map[string]any{
 						"name": fmt.Sprintf("f%d.mp4", i),
 						"size": 1 << 20, "is_dir": false, "modified": "2026-08-11 10:00:00",

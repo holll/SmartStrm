@@ -232,11 +232,9 @@ func TestOverwriteRunningTaskCannotDelete(t *testing.T) {
 func TestConcurrentConfigReadersAndWriters(t *testing.T) {
 	_, r, _ := testAPI(t)
 	var wg sync.WaitGroup
-	for i := 0; i < 6; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			for j := 0; j < 15; j++ {
+	for i := range 6 {
+		wg.Go(func() {
+			for j := range 15 {
 				path := "/api/tasks"
 				method := "GET"
 				var body any
@@ -250,7 +248,7 @@ func TestConcurrentConfigReadersAndWriters(t *testing.T) {
 					t.Errorf("%d %s", w.Code, w.Body)
 				}
 			}
-		}(i)
+		})
 	}
 	wg.Wait()
 }

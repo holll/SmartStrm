@@ -11,7 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -50,8 +50,11 @@ type Generator struct {
 	logger  Logger
 	options RunOptions
 
-	// 同步模式：远端存在的本地文件集合（相对 taskDir 的路径）
-	remoteSet map[string]bool
+	// The manifest is the only proof that a local file may be cleaned up.
+	artifacts        map[string]db.Artifact
+	pendingArtifacts []db.Artifact
+	seenOutputs      map[string]bool
+	sourceKey        string
 	// 目录时间检查缓存: remotePath → 上次扫描时的远端 mtime(unix)（持久化于 SQLite dir_cache 表）
 	dirCache map[string]int64
 }
@@ -64,14 +67,12 @@ func New(cfg *config.Config, task *config.Task, drv driver.Driver, database *db.
 	cfg = snapshot
 	task = &taskCopy
 	return &Generator{
-		cfg:       cfg,
-		task:      task,
-		drv:       drv,
-		db:        database,
-		taskDir:   filepath.Join(cfg.STRM.SaveDir, task.Name),
-		client:    &http.Client{Timeout: 60 * time.Second},
-		remoteSet: map[string]bool{},
-		dirCache:  map[string]int64{},
+		cfg:     cfg,
+		task:    task,
+		drv:     drv,
+		db:      database,
+		taskDir: filepath.Join(cfg.STRM.SaveDir, task.Name),
+		client:  &http.Client{Timeout: 60 * time.Second},
 	}
 }
 
@@ -122,16 +123,27 @@ func (g *Generator) RunWithOptions(ctx context.Context, options RunOptions) *Res
 		return g.result
 	}
 	g.taskDir = safeDir
+	g.dirCache = make(map[string]int64)
+	g.seenOutputs = make(map[string]bool)
+	g.artifacts = make(map[string]db.Artifact)
+	g.pendingArtifacts = nil
+	g.sourceKey = g.artifactSourceKey()
+	if g.db != nil {
+		g.artifacts, err = g.db.LoadArtifacts(g.taskDir)
+		if err != nil {
+			g.result.Errors = append(g.result.Errors, fmt.Sprintf("读取托管产物失败: %v", err))
+			return g.result
+		}
+	}
 	if err := os.MkdirAll(g.taskDir, 0o755); err != nil {
 		g.result.Errors = append(g.result.Errors, fmt.Sprintf("创建目录失败: %v", err))
 		return g.result
 	}
 	if g.options.RebuildSTRM {
-		// A STRM-only scan cannot certify that copy files were processed. Invalidate
-		// the normal namespace and do not publish a new cache for this partial mode.
-		g.dirCache = map[string]int64{}
+		// Rebuilding B may change files still certified by A's active cache.
+		// Invalidate every namespace before writing and do not publish a new one.
 		if g.db != nil {
-			if err := g.db.DeleteDirCache(g.cacheKey()); err != nil {
+			if err := g.db.InvalidateDirCache(g.task.Name); err != nil {
 				g.result.Errors = append(g.result.Errors, fmt.Sprintf("清除重建缓存失败: %v", err))
 				return g.result
 			}
@@ -158,6 +170,9 @@ func (g *Generator) RunWithOptions(ctx context.Context, options RunOptions) *Res
 	g.logf("INFO", "==================================================")
 	g.logf("INFO", ">>> 开始生成")
 	complete := g.walkDir(ctx, g.task.StoragePath, "", 0)
+	// Even a partial scan may have published files. Save those records before
+	// considering cleanup; a manifest failure must never authorize deletion.
+	g.flushArtifacts()
 	complete = complete && ctx.Err() == nil && len(g.result.Errors) == 0
 
 	if complete && !g.options.RebuildSTRM && !g.task.Incremental {
@@ -167,7 +182,7 @@ func (g *Generator) RunWithOptions(ctx context.Context, options RunOptions) *Res
 	complete = complete && ctx.Err() == nil && len(g.result.Errors) == 0
 	if complete && !g.options.RebuildSTRM {
 		g.saveDirCache()
-	} else if g.db != nil {
+	} else if g.db != nil && !g.options.RebuildSTRM {
 		if err := g.db.DeleteDirCache(g.cacheKey()); err != nil {
 			g.result.Errors = append(g.result.Errors, fmt.Sprintf("清除失败任务缓存失败: %v", err))
 		}
@@ -212,51 +227,29 @@ func (g *Generator) walkDir(ctx context.Context, remotePath, localRel string, mt
 		return false
 	}
 
-	for _, f := range files {
-		if err := ctx.Err(); err != nil {
-			g.logf("WARN", "任务被停止，中断于 %s", remotePath)
+	entries, ok := g.planOutputs(ctx, remotePath, localRel, files)
+	if !ok {
+		return false
+	}
+	for _, e := range entries {
+		if ctx.Err() != nil || len(g.result.Errors) > errorsBefore {
 			return false
 		}
-
-		if !safeComponent(f.Name) {
-			g.result.Errors = append(g.result.Errors, "非法远端文件名: "+f.Name)
-			return false
-		}
-		// 插件关键词过滤（文件计跳过，目录计跳过目录）
-		if g.skipByPlugins(f.Name, f.IsDir) {
-			g.logf("DEBUG", "关键词过滤跳过: %s/%s", remotePath, f.Name)
-			if f.IsDir {
-				g.result.SkippedDirs++
-			} else {
-				g.result.Skipped++
-			}
-			continue
-		}
-
-		rel := f.Name
-		if localRel != "" {
-			rel = filepath.ToSlash(filepath.Join(localRel, f.Name))
-		}
-
-		if f.IsDir {
-			// 目录时间检查：远端目录未更新则跳过递归
-			if !g.options.RebuildSTRM && g.task.Incremental && g.task.DirTimeCheck && g.dirUnchanged(remotePath, f) {
-				g.logf("DEBUG", "目录未变化跳过: %s/%s", remotePath, f.Name)
+		if e.file.IsDir {
+			if !g.options.RebuildSTRM && g.task.Incremental && g.task.DirTimeCheck && g.dirUnchanged(remotePath, e.file) {
+				g.logf("DEBUG", "目录未变化跳过: %s", e.remote)
 				g.result.SkippedDirs++
 				continue
 			}
-			if !g.walkDir(ctx, joinRemote(remotePath, f.Name), rel, f.Modified.Unix()) {
+			if !g.walkDir(ctx, e.remote, e.rel, e.file.Modified.Unix()) {
 				return false
 			}
 			continue
 		}
-
-		ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(f.Name), "."))
-		switch {
-		case g.isMediaExt(ext):
-			g.generateStrm(ctx, f, remotePath, rel, ext)
-		case !g.options.RebuildSTRM && g.isCopyExt(ext):
-			g.copyFile(ctx, f, remotePath, localDir)
+		if e.kind == artifactSTRM {
+			g.generateStrm(ctx, e)
+		} else {
+			g.copyFile(ctx, e)
 		}
 	}
 
@@ -270,60 +263,128 @@ func (g *Generator) walkDir(ctx context.Context, remotePath, localRel string, mt
 	return true
 }
 
-// generateStrm 为媒体文件生成 STRM
-func (g *Generator) generateStrm(ctx context.Context, f driver.File, remotePath, rel, ext string) {
-	// 大小阈值
-	if g.env.MediaSize > 0 && f.Size < int64(g.env.MediaSize)*1024*1024 {
-		g.result.Skipped++
-		return
-	}
+type output struct {
+	file              driver.File
+	rel, remote, kind string
+	existed           bool
+}
 
-	name := strings.TrimSuffix(f.Name, filepath.Ext(f.Name))
-	strmName := fmt.Sprintf("%s.(%s).strm", name, ext)
-	// 自定义文件名插件
-	if g.env != nil {
-		for _, p := range plugins.List() {
-			if nf, ok := p.(plugins.NameFormatter); ok && p.Enabled(g.env.PluginConfig(p)) {
-				if s := nf.FormatName(g.env, name, ext); s != "" {
-					strmName = s
+// planOutputs validates the whole sibling set before writing a single target.
+// A directory, generated STRM and copied asset all occupy the same namespace.
+func (g *Generator) planOutputs(ctx context.Context, remotePath, localRel string, files []driver.File) ([]output, bool) {
+	entries := make([]output, 0, len(files))
+	targets := make(map[string]string, len(files))
+	for _, f := range files {
+		if ctx.Err() != nil {
+			return nil, false
+		}
+		if !safeComponent(f.Name) {
+			g.result.Errors = append(g.result.Errors, "非法远端文件名: "+f.Name)
+			return nil, false
+		}
+		if g.skipByPlugins(f.Name, f.IsDir) {
+			g.logf("DEBUG", "关键词过滤跳过: %s/%s", remotePath, f.Name)
+			if f.IsDir {
+				g.result.SkippedDirs++
+			} else {
+				g.result.Skipped++
+			}
+			continue
+		}
+		e := output{file: f, remote: joinRemote(remotePath, f.Name)}
+		reserveOnly := false
+		name := f.Name
+		if !f.IsDir {
+			ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(f.Name), "."))
+			switch {
+			case g.isMediaExt(ext):
+				if g.env.MediaSize > 0 && f.Size < int64(g.env.MediaSize)*1024*1024 {
+					g.result.Skipped++
+					continue
 				}
+				e.kind = artifactSTRM
+				name = g.strmName(f.Name, ext)
+				if !safeComponent(name) || !strings.EqualFold(filepath.Ext(name), ".strm") {
+					g.result.Errors = append(g.result.Errors, "非法 STRM 文件名: "+name)
+					return nil, false
+				}
+			case g.isCopyExt(ext):
+				e.kind = artifactCopy
+				reserveOnly = g.options.RebuildSTRM
+			default:
+				continue
+			}
+		}
+		e.rel = filepath.ToSlash(filepath.Join(localRel, name))
+		// Use a conservative comparison so output trees remain safe when served
+		// from a case-insensitive or Windows-mounted filesystem.
+		key := strings.ToLower(name)
+		if previous, found := targets[key]; found {
+			g.result.Errors = append(g.result.Errors, fmt.Sprintf("输出路径冲突 %s: %s 与 %s", e.rel, previous, e.remote))
+			return nil, false
+		}
+		targets[key] = e.remote
+		if reserveOnly {
+			continue
+		}
+		if e.kind != "" {
+			local := filepath.Join(g.taskDir, filepath.FromSlash(e.rel))
+			if err := safeLocal(g.taskDir, local); err != nil {
+				g.result.Errors = append(g.result.Errors, err.Error())
+				return nil, false
+			}
+			st, err := os.Lstat(local)
+			switch {
+			case err == nil && st.Mode().IsRegular():
+				e.existed = true
+				if a, ok := g.artifacts[e.rel]; ok && (a.RemotePath != e.remote || a.Kind != e.kind) {
+					g.result.Errors = append(g.result.Errors, fmt.Sprintf("输出路径冲突 %s: 已归属 %s，不能覆盖为 %s", e.rel, a.RemotePath, e.remote))
+					return nil, false
+				}
+			case os.IsNotExist(err):
+			case err != nil:
+				g.result.Errors = append(g.result.Errors, err.Error())
+				return nil, false
+			default:
+				g.result.Errors = append(g.result.Errors, "输出目标不是普通文件: "+e.rel)
+				return nil, false
+			}
+		}
+		entries = append(entries, e)
+	}
+	return entries, true
+}
+
+func (g *Generator) strmName(fileName, ext string) string {
+	name := strings.TrimSuffix(fileName, filepath.Ext(fileName))
+	for _, p := range plugins.List() {
+		if nf, ok := p.(plugins.NameFormatter); ok && p.Enabled(g.env.PluginConfig(p)) {
+			if s := nf.FormatName(g.env, name, ext); s != "" {
+				return s
 			}
 		}
 	}
+	return fmt.Sprintf("%s.(%s).strm", name, ext)
+}
 
-	remoteFull := joinRemote(remotePath, f.Name)
-	content := g.buildContent(remoteFull)
-
-	// 内容替换插件
-	if g.env != nil {
-		for _, p := range plugins.List() {
-			if cm, ok := p.(plugins.ContentModifier); ok && p.Enabled(g.env.PluginConfig(p)) {
-				content = cm.ModifyContent(g.env, content)
-			}
+func (g *Generator) generateStrm(ctx context.Context, e output) {
+	content := g.buildContent(e.remote)
+	for _, p := range plugins.List() {
+		if cm, ok := p.(plugins.ContentModifier); ok && p.Enabled(g.env.PluginConfig(p)) {
+			content = cm.ModifyContent(g.env, content)
 		}
 	}
-
-	// 本地路径：远端相对目录 + STRM 文件名
-	localDir := filepath.Dir(filepath.Join(g.taskDir, filepath.FromSlash(rel)))
-	if !safeComponent(strmName) || (g.options.RebuildSTRM && !strings.EqualFold(filepath.Ext(strmName), ".strm")) {
-		g.result.Errors = append(g.result.Errors, "非法 STRM 文件名: "+strmName)
-		return
-	}
-	localPath := filepath.Join(localDir, strmName)
-	if err := safeLocal(g.taskDir, localPath); err != nil {
-		g.result.Errors = append(g.result.Errors, err.Error())
-		return
-	}
-
+	localPath := filepath.Join(g.taskDir, filepath.FromSlash(e.rel))
 	if err := writeSTRMContext(ctx, localPath, content); err != nil {
 		msg := fmt.Sprintf("写入 %s 失败: %v", localPath, err)
 		g.result.Errors = append(g.result.Errors, msg)
 		g.logf("ERROR", "%s", msg)
 		return
 	}
-	g.remoteSet[filepath.ToSlash(relFrom(g.taskDir, localPath))] = true
+	g.recordArtifact(e.rel, e.remote, e.kind, fmt.Sprintf("%x", sha256.Sum256([]byte(content))), e.file, e.existed)
+	g.seenOutputs[e.rel] = true
 	g.result.Generated++
-	g.logf("INFO", "生成 %s → %s", remoteFull, localPath)
+	g.logf("INFO", "生成 %s → %s", e.remote, localPath)
 }
 
 // buildContent 构建 STRM 内容：{base}/d/{路径}（路径兼容模式，直链解析交给 OpenList）
@@ -339,43 +400,55 @@ func (g *Generator) buildContent(remoteFull string) string {
 	return base + "/d" + remoteFull
 }
 
-// copyFile 复制刮削文件到本地
-func (g *Generator) copyFile(ctx context.Context, f driver.File, remotePath, localDir string) {
-	dst := filepath.Join(localDir, f.Name)
-	if err := safeLocal(g.taskDir, dst); err != nil {
-		g.result.Errors = append(g.result.Errors, err.Error())
-		return
-	}
-
-	// 已存在且大小一致则跳过
-	if st, err := os.Stat(dst); err == nil && st.Size() == f.Size {
-		g.remoteSet[filepath.ToSlash(relFrom(g.taskDir, dst))] = true
-		g.result.Skipped++
-		return
+// copyFile validates the download before replacing any previous file.
+func (g *Generator) copyFile(ctx context.Context, e output) {
+	f := e.file
+	dst := filepath.Join(g.taskDir, filepath.FromSlash(e.rel))
+	if a, ok := g.artifacts[e.rel]; ok && e.existed && f.Size >= 0 && !f.Modified.IsZero() &&
+		a.SourceKey == g.sourceKey && a.Size == f.Size && a.RemoteModified == f.Modified.UTC().Format(time.RFC3339Nano) {
+		if old, err := os.Open(dst); err == nil {
+			unchanged := matchesArtifact(ctx, old, a.Checksum)
+			_ = old.Close()
+			if unchanged {
+				g.seenOutputs[e.rel] = true
+				g.result.Skipped++
+				return
+			}
+		}
 	}
 
 	base := g.drv.(interface{ Base() string }).Base()
-	dlURL := strings.TrimSuffix(base, "/") + "/d" + escapePath(joinRemote(remotePath, f.Name))
+	dlURL := strings.TrimSuffix(base, "/") + "/d" + escapePath(e.remote)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
 	if err != nil {
 		g.result.Errors = append(g.result.Errors, err.Error())
 		return
 	}
+	// Keep Content-Length comparable to the listed object size.
+	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := g.client.Do(req)
 	if err != nil {
-		msg := fmt.Sprintf("下载 %s 失败: %v", f.Name, err)
-		g.result.Errors = append(g.result.Errors, msg)
-		g.logf("ERROR", "%s", msg)
+		g.result.Errors = append(g.result.Errors, fmt.Sprintf("下载 %s 失败: %v", f.Name, err))
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		msg := fmt.Sprintf("下载 %s: HTTP %d", f.Name, resp.StatusCode)
-		g.result.Errors = append(g.result.Errors, msg)
-		g.logf("ERROR", "%s", msg)
+		g.result.Errors = append(g.result.Errors, fmt.Sprintf("下载 %s: HTTP %d", f.Name, resp.StatusCode))
 		return
 	}
-	out, err := os.CreateTemp(localDir, ".smartstrm-copy-*")
+	expected := f.Size
+	if expected < 0 {
+		expected = resp.ContentLength
+	}
+	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
+		g.result.Errors = append(g.result.Errors, fmt.Sprintf("下载 %s: 意外的内容编码 %s", f.Name, encoding))
+		return
+	}
+	if expected < 0 || resp.ContentLength >= 0 && resp.ContentLength != expected {
+		g.result.Errors = append(g.result.Errors, fmt.Sprintf("下载 %s: 无法确认文件大小 (列表=%d，响应=%d)", f.Name, f.Size, resp.ContentLength))
+		return
+	}
+	out, err := os.CreateTemp(filepath.Dir(dst), ".smartstrm-copy-*")
 	if err != nil {
 		g.result.Errors = append(g.result.Errors, fmt.Sprintf("创建临时文件失败: %v", err))
 		return
@@ -385,54 +458,37 @@ func (g *Generator) copyFile(ctx context.Context, f driver.File, remotePath, loc
 		g.result.Errors = append(g.result.Errors, fmt.Sprintf("设置文件权限失败: %v", finishCopy(out, err, tmp, dst, os.Rename)))
 		return
 	}
-	_, copyErr := io.Copy(out, resp.Body)
-	if err := finishCopy(out, copyErr, tmp, dst, os.Rename); err != nil {
+	hash := sha256.New()
+	w := io.MultiWriter(out, hash)
+	n, copyErr := io.Copy(w, io.LimitReader(resp.Body, expected))
+	if copyErr == nil && n != expected {
+		copyErr = fmt.Errorf("文件大小不符: 收到 %d 字节，预期 %d 字节", n, expected)
+	}
+	if copyErr == nil {
+		// Read beyond the expected length without writing any more bytes. This
+		// catches oversized chunked bodies and surfaces stream errors at EOF.
+		var extra [1]byte
+		switch more, err := io.ReadFull(resp.Body, extra[:]); {
+		case more != 0:
+			copyErr = fmt.Errorf("文件超过预期的 %d 字节", expected)
+		case err != io.EOF:
+			copyErr = err
+		}
+	}
+	if err := finishCopy(out, copyErr, tmp, dst, func(src, dst string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return os.Rename(src, dst)
+	}); err != nil {
 		g.result.Errors = append(g.result.Errors, fmt.Sprintf("复制 %s 失败: %v", dst, err))
 		return
 	}
-	g.remoteSet[filepath.ToSlash(relFrom(g.taskDir, dst))] = true
+	g.recordArtifact(e.rel, e.remote, e.kind, fmt.Sprintf("%x", hash.Sum(nil)), f, e.existed)
+	g.seenOutputs[e.rel] = true
 	g.result.Copied++
-	g.logf("INFO", "复制 %s → %s", joinRemote(remotePath, f.Name), dst)
+	g.logf("INFO", "复制 %s → %s", e.remote, dst)
 	g.delayCopy(ctx)
-}
-
-// cleanupLocal 同步模式：删除远端已不存在的本地文件
-func (g *Generator) cleanupLocal(ctx context.Context) {
-	var localFiles []string
-	err := filepath.Walk(g.taskDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if info.IsDir() {
-			return nil
-		}
-		rel := relFrom(g.taskDir, path)
-		if g.task.KeepLocalAst && !strings.HasSuffix(rel, ".strm") {
-			return nil // 保留本地刮削文件
-		}
-		if !g.remoteSet[filepath.ToSlash(rel)] {
-			localFiles = append(localFiles, path)
-		}
-		return nil
-	})
-	if err != nil {
-		g.result.Errors = append(g.result.Errors, fmt.Sprintf("枚举清理目录失败: %v", err))
-		return
-	}
-	sort.Strings(localFiles)
-	for _, p := range localFiles {
-		if ctx.Err() != nil {
-			return
-		}
-		if err := os.Remove(p); err == nil {
-			g.result.Removed++
-			g.logf("INFO", "清理（远端已不存在）: %s", p)
-		} else {
-			msg := fmt.Sprintf("清理 %s 失败: %v", p, err)
-			g.result.Errors = append(g.result.Errors, msg)
-			g.logf("ERROR", "%s", msg)
-		}
-	}
 }
 
 // ============ 目录时间检查（缓存持久化于 SQLite） ============
@@ -490,21 +546,11 @@ func (g *Generator) skipByPlugins(name string, isDir bool) bool {
 }
 
 func (g *Generator) isMediaExt(ext string) bool {
-	for _, e := range g.env.MediaExt {
-		if e == ext {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(g.env.MediaExt, ext)
 }
 
 func (g *Generator) isCopyExt(ext string) bool {
-	for _, e := range g.env.CopyExt {
-		if e == ext {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(g.env.CopyExt, ext)
 }
 
 func (g *Generator) delayList(ctx context.Context) bool {

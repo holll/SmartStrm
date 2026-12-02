@@ -8,14 +8,13 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"smartstrm/internal/config"
 	"smartstrm/internal/db"
-	"smartstrm/internal/driver"
 	"smartstrm/internal/task"
 )
 
@@ -55,7 +54,8 @@ func (h *Handler) Register(r *gin.Engine) {
 
 // dispatch 统一入口：按请求体区分 Emby 通知与任务触发
 func (h *Handler) dispatch(c *gin.Context) {
-	if c.Param("token") != h.cfg.Snapshot().Webhook.Token {
+	cfg := h.cfg.Snapshot()
+	if c.Param("token") != cfg.Webhook.Token {
 		c.JSON(http.StatusForbidden, gin.H{"error": "无效的 token"})
 		return
 	}
@@ -64,7 +64,7 @@ func (h *Handler) dispatch(c *gin.Context) {
 	body, _ := io.ReadAll(c.Request.Body)
 	var wh embyWebhook
 	if err := json.Unmarshal(body, &wh); err == nil && wh.Event != "" {
-		h.embyDelete(c, body, wh)
+		h.embyDelete(c, cfg, body, wh)
 		return
 	}
 	h.trigger(c, body)
@@ -93,7 +93,7 @@ func (h *Handler) trigger(c *gin.Context, body []byte) {
 	}
 	var names []string
 	var failed []string
-	for _, name := range strings.Split(tasks, ",") {
+	for name := range strings.SplitSeq(tasks, ",") {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			continue
@@ -135,8 +135,8 @@ type embyWebhook struct {
 }
 
 // embyDelete Emby 删除通知 → 删除远端存储文件
-func (h *Handler) embyDelete(c *gin.Context, body []byte, wh embyWebhook) {
-	es := h.cfg.Snapshot().Webhook.EmbyDeleteSync
+func (h *Handler) embyDelete(c *gin.Context, cfg *config.Config, body []byte, wh embyWebhook) {
+	es := cfg.Webhook.EmbyDeleteSync
 	// 记录完整处理日志：收到的通知、动作、远端路径、结果
 	logWebhook := func(action, target, remote, result, detail string) {
 		h.logWebhook(db.WebhookLog{
@@ -154,98 +154,30 @@ func (h *Handler) embyDelete(c *gin.Context, body []byte, wh embyWebhook) {
 
 	log.Printf("Emby webhook: %s", string(body))
 	switch wh.Event {
-	case "item.deleted", "ItemDeleted", "library.deleted":
+	case "item.deleted", "ItemDeleted":
 	default:
 		logWebhook("emby_delete", wh.Item.Path, "", "skipped", "不支持的事件类型: "+wh.Event)
 		c.String(http.StatusOK, "ignored")
 		return
 	}
 	if wh.Item.Path == "" {
-		logWebhook("emby_delete", "", "", "skipped", "通知缺少 Item.Path（整库删除事件）")
+		logWebhook("emby_delete", "", "", "skipped", "物品通知缺少 Item.Path")
 		c.String(http.StatusOK, "ok")
 		return
 	}
 
-	remoteDir, err := h.removeRemote(wh.Item.Path)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	defer cancel()
+	remotePath, err := removeRemote(ctx, cfg, wh.Item.Path)
 	if err != nil {
 		h.audit("webhook", "emby_delete_failed", wh.Item.Path, err.Error())
-		logWebhook("emby_delete_failed", wh.Item.Path, remoteDir, "failed", err.Error())
+		logWebhook("emby_delete_failed", wh.Item.Path, remotePath, "failed", err.Error())
 		log.Printf("Emby 删除同步失败: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	h.audit("webhook", "emby_delete", wh.Item.Path, "")
-	logWebhook("emby_delete", wh.Item.Path, remoteDir, "ok", "已删除远端路径")
+	logWebhook("emby_delete", wh.Item.Path, remotePath, "ok", "已删除远端文件")
+	log.Printf("Emby 删除同步: %s -> %s", wh.Item.Path, remotePath)
 	c.String(http.StatusOK, "ok")
-}
-
-// removeRemote 将 Emby 中的 strm 路径映射为远端路径并删除；
-// 返回映射后的远端路径（即使删除失败也返回，便于日志记录）
-func (h *Handler) removeRemote(embyPath string) (string, error) {
-	cfg := h.cfg.Snapshot()
-	es := cfg.Webhook.EmbyDeleteSync
-
-	// 1. 校验前缀：strm 目录在 Emby 中的路径
-	if !withinPath(embyPath, es.StrmInEmby) {
-		return "", fmt.Errorf("非法路径，不在 strm 目录内: %s", embyPath)
-	}
-	relative := strings.TrimPrefix(filepath.Clean(embyPath), filepath.Clean(es.StrmInEmby))
-	relative = strings.TrimPrefix(relative, "/")
-
-	// 2. .strm 文件去掉文件名，统一按文件夹处理
-	if strings.HasSuffix(strings.ToLower(relative), ".strm") {
-		relative = filepath.Dir(relative)
-	}
-
-	// 3. 拼接存储内路径
-	remoteDir := filepath.ToSlash(filepath.Join(es.StoragePathMap, relative))
-	remoteDir = filepath.ToSlash(filepath.Clean(remoteDir))
-
-	// 4. 白名单校验，防误删
-	allowed := false
-	for _, p := range es.AllowedPrefix {
-		if withinPath(remoteDir, p) {
-			allowed = true
-			break
-		}
-	}
-	if !allowed {
-		return remoteDir, fmt.Errorf("超出允许删除范围: %s", remoteDir)
-	}
-
-	// 5. 调用存储驱动删除
-	var storageCfg *config.Storage
-	for i := range cfg.Storages {
-		if cfg.Storages[i].Name == es.Storage {
-			storageCfg = &cfg.Storages[i]
-			break
-		}
-	}
-	if storageCfg == nil {
-		return remoteDir, fmt.Errorf("删除存储 %s 不存在", es.Storage)
-	}
-	drv, err := driver.New(storageCfg.Driver, storageCfg.URL, storageCfg.Token)
-	if err != nil {
-		return remoteDir, err
-	}
-	if err := drv.Remove(context.Background(), remoteDir); err != nil {
-		return remoteDir, fmt.Errorf("删除 %s 失败: %w", remoteDir, err)
-	}
-	log.Printf("Emby 删除同步: %s -> %s", embyPath, remoteDir)
-	return remoteDir, nil
-}
-
-// Compare cleaned absolute paths at component boundaries, never raw string prefixes.
-func withinPath(value, prefix string) bool {
-	if prefix == "" || !filepath.IsAbs(prefix) || !filepath.IsAbs(value) || strings.ContainsAny(value, "\\\x00") {
-		return false
-	}
-	for _, p := range strings.Split(value, "/") {
-		if p == ".." {
-			return false
-		}
-	}
-	p := filepath.Clean(prefix)
-	v := filepath.Clean(value)
-	return v == p || strings.HasPrefix(v, strings.TrimSuffix(p, "/")+"/")
 }

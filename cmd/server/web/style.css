@@ -67,13 +67,13 @@ body{
 code,.mono{font-family:ui-monospace,Consolas,"SF Mono",Menlo,monospace}
 
 /* ===== LOGIN ===== */
-#login{position:fixed;inset:0;background:var(--bg-color);display:flex;align-items:center;z-index:1000;overflow:hidden}
-/* 柔和品牌渐变氛围背景 */
-#login::before,
-#login::after{content:'';position:absolute;border-radius:50%;filter:blur(60px);pointer-events:none}
-#login::before{width:420px;height:420px;left:-120px;top:-160px;background:rgba(0,162,233,.14)}
-#login::after{width:460px;height:460px;right:-140px;bottom:-200px;background:rgba(0,123,176,.12)}
-.login-container{max-width:400px;width:100%;padding:16px;margin:auto;position:relative;z-index:1}
+#login{
+  position:fixed;inset:0;display:flex;z-index:1000;overflow:auto;
+  background:radial-gradient(ellipse at left top,rgba(0,162,233,.14),transparent 45%),
+    radial-gradient(ellipse at right bottom,rgba(0,123,176,.12),transparent 45%),var(--bg-color);
+}
+/* 自适应边距保留高屏居中，短屏不足时从顶部开始滚动。 */
+.login-container{max-width:400px;width:100%;padding:16px;margin:auto;flex:none}
 .login-card{
   background-color:var(--bg-card);
   border-radius:var(--radius);
@@ -356,8 +356,18 @@ input[type=checkbox]{accent-color:var(--primary)}
 @keyframes cardIn{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
 
 /* ===== 移动端 ===== */
+.mobile-header,.sidebar-close,.task-cell-label{display:none}
+.table-link{background:none;border:0;color:var(--primary);text-align:start;padding:.25rem;font:inherit;max-width:100%;overflow-wrap:anywhere}
+.table-link:hover{text-decoration:underline}
+.directory-link{display:flex;align-items:center;gap:.5rem;width:100%;min-height:2.75rem}
+#browseStorage{max-width:200px;min-width:0;text-overflow:ellipsis}
+#browseTitle,.modal-title{min-width:0;overflow-wrap:anywhere}
+.card-head h5{min-width:0;max-width:100%}
+body.dialog-open{overflow:hidden}
+.dialog-box{max-height:min(90vh,calc(100% - 1rem));max-height:min(90dvh,100%)}
+.modal-footer{flex-wrap:wrap}
 .top-nav-toggle{
-  display:none;position:fixed;top:.8rem;left:.8rem;z-index:1100;background:#fff;
+  display:inline-flex;background:#fff;
   border:1px solid var(--border-strong);border-radius:.6rem;padding:0;color:var(--text-main);
   width:2.75rem;height:2.75rem;align-items:center;justify-content:center;
   font-size:1.3rem;line-height:1;box-shadow:var(--shadow-1);transition:background-color var(--t);
@@ -369,10 +379,24 @@ input[type=checkbox]{accent-color:var(--primary)}
   #app.sidebar-open::after{content:'';position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:1001}
   /* 抽屉打开时锁定背景滚动 */
   body:has(#app.sidebar-open){overflow:hidden}
+  .mobile-header{display:flex;gap:.8rem;align-items:center;padding:.55rem .9rem;background:#fff;border-bottom:1px solid var(--border-color);font-weight:700}
+  .sidebar-header{justify-content:space-between;gap:.3rem;padding-inline:.75rem}
+  .sidebar-close{display:inline-grid;place-items:center;padding:0}
   .main-content{margin-left:0;padding:.9rem}
-  .top-nav-toggle{display:inline-flex}
   /* 触摸目标 ≥44px */
-  .table .btn{min-width:2.75rem;min-height:2.75rem;display:inline-flex;align-items:center;justify-content:center}
+  .card-head .btn,.modal-footer .btn,.browser-card .btn,.sidebar-close,.nav-link,.table .btn,.table-link{min-width:2.75rem;min-height:2.75rem}
+  .table .btn{display:inline-flex;align-items:center;justify-content:center}
+  .card-head > div{display:flex;gap:.5rem;flex-wrap:wrap}
+  .card-head > div .btn{margin:0!important}
+  .form-control,.form-select,.login-body .form-control{font-size:1rem}
+  .task-table,.task-table tbody{display:block}
+  .task-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  .task-table tbody tr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);border-bottom:1px solid var(--border-color);padding:.6rem 0;gap:.25rem .65rem}
+  .task-table tbody th,.task-table tbody td{min-width:0;padding:.25rem;border:0;text-align:start;white-space:normal;overflow-wrap:anywhere}
+  .task-table .task-name,.task-table .task-actions,.task-table .empty{grid-column:1 / -1}
+  .task-cell-label{display:block;font-size:.78rem;color:var(--muted);margin-bottom:.14rem}
+  .task-actions .btn-group-sm{display:flex;flex-wrap:wrap;gap:.4rem}
+  .task-table .table-link{min-width:0;padding-inline:0}
   /* 卡片内边距在窄屏适当收紧 */
   .card{padding:0 1.1rem 1.1rem;border-radius:12px;margin-bottom:1rem}
   .card-head{padding:.9rem 1.1rem;border-radius:12px 12px 0 0;margin:0 -1.1rem}
@@ -382,13 +406,21 @@ input[type=checkbox]{accent-color:var(--primary)}
   .stat-value{font-size:1.5rem}
   /* 存储浏览工具栏换行 */
   .browser-card .input-group{flex-wrap:wrap;row-gap:.5rem}
-  .browser-card .input-group .form-control{min-width:10rem}
-  /* 保存类按钮防文本抖动 */
-  .btn-primary{min-width:6rem}
-  .browser-card{height:calc(100vh - 2rem)}
+  .browser-card .input-group .form-control{min-width:0;flex-basis:7rem}
+  .browser-card .input-group .form-select{flex-basis:6rem}
+  .browser-card{height:auto}
+  .browser-card .card-body{overflow:visible}
+  .browser-card .table-responsive{max-height:60vh;max-height:60dvh}
+  .browser-card td:first-child{min-width:8rem;overflow-wrap:anywhere}
   /* 对话框在窄屏留边距 */
   .dialog{padding:.6rem}
   .modal-body{padding:1.25rem}
+}
+@media(max-height:440px){
+  .login-header{padding:1rem 1rem .25rem}
+  .login-header p:first-child{margin:0}
+  .login-header .logo-icon{width:36px;height:36px;margin-bottom:.4rem;font-size:1.15rem}
+  .login-body{padding:1rem 1.25rem}
 }
 @media(max-width:480px){.stat-grid{grid-template-columns:1fr}}
 @media(max-width:600px){.card-head{flex-direction:column;align-items:flex-start}}

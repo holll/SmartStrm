@@ -2,6 +2,23 @@ package db
 
 import "database/sql"
 
+// InvalidateDirCache removes all fingerprints for a task and rejects pending
+// writes for the previously active fingerprint. Call before output-only rewrites.
+func (d *DB) InvalidateDirCache(task string) error {
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM dir_cache WHERE task=? OR instr(task, ?)=1`, task, task+"\x00"); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM settings WHERE key=?`, "dir_cache_namespace/"+task); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // LoadDirCacheNamespace activates the current fingerprint transactionally. Changing
 // A -> B -> A must rescan too: output may have changed while B was active.
 func (d *DB) LoadDirCacheNamespace(task, namespace string) (map[string]int64, error) {

@@ -78,28 +78,25 @@ generator.Run(ctx)
 walkDir(根路径, "", mtime=0)                    递归：
   ├─ driver.List(path)（per_page=100 循环翻页）  1. 列出目录
   ├─ 限速器 + task_delay.list_delay             2. 请求排队 + 延时（降风控）
-  ├─ 记录目录 mtime → 内存快照                   3. 目录时间检查收集
-  └─ 遍历条目：
-       ├─ 插件过滤（skip_keyword.ShouldSkip）    4. 关键词过滤
-       ├─ 目录：dir_time_check 对比缓存跳过      5. 目录时间检查（mtime 解析失败不跳过）
-       │        └─ 递归 walkDir
+  ├─ 预检同级输出目标（目录 / STRM / 复制文件）；冲突报错，不写入该目录的产物
+  └─ 遍历通过过滤的条目：
+       ├─ 目录：增量模式下对比目录 mtime 缓存；其它情况递归扫描
        ├─ 媒体文件（后缀∈media_ext 且 size≥阈值）
-       │        ├─ 命名：默认 {name}.({ext}).strm → custom_strm_name 覆盖
-       │        ├─ 内容：{base}/d/{路径}（直链解析交给 OpenList 按需处理）
-       │        ├─ URL 编码（可选，路径逐段 PathEscape 保留 /）
-       │        ├─ content_replace 插件链修改内容
-       │        └─ 写入本地 .tmp+rename 原子写 → remoteSet 登记
+       │       ├─ 命名：默认 {name}.({ext}).strm → custom_strm_name 覆盖
+       │       ├─ 内容：构造、编码远端路径并应用 content_replace
+       │       └─ 写入临时文件，成功后原子替换
        └─ 刮削文件（后缀∈copy_ext）
-                ├─ 大小一致则跳过（复用）
-                └─ 下载到本地（/d/ 直链，重名 .tmp 原子写）
+               ├─ 大小、远端修改时间和本地指纹均匹配才复用
+               └─ 下载到临时文件，校验字节数后原子替换
         │
         ▼
-saveDirCache()：事务批量 upsert 到 dir_cache（按任务分区）
+批量保存托管产物（输出路径、远端对象与本地内容指纹）
         │
         ▼
-非增量模式（incremental=false）：cleanupLocal()
-  删除 remoteSet 之外的本地文件（keep_local_asset=true 时保留非 .strm；
-  .smartstrm 元数据目录一律不清理）
+完整同步扫描：只清理远端精确查询确认已删除、且本地未修改的托管产物
+        │
+        ▼
+完整正常运行：事务批量更新 dir_cache（按任务和配置分区）
         │
         ▼
 FinishRun：更新 runs 记录（success/error/stopped + generated/copied/removed/skipped）
@@ -127,11 +124,13 @@ FinishRun：更新 runs 记录（success/error/stopped + generated/copied/remove
 | 模式 | 行为 |
 |---|---|
 | `incremental=true` | 只生成/更新新增文件，不清理 |
-| `incremental=false` | 同步：扫描结束后清理本地 `remoteSet` 之外的 `.strm`（远端已删除联动清理） |
+| `incremental=false` | 同步：完整扫描后，只有产物清单记录、内容仍未修改、且远端精确查询确认已删除的文件才可清理。`keep_local_asset=true` 时不清理复制资产。 |
+
+升级前已有的文件不会自动成为可清理的托管产物。没有数据库或待删除对象无法可靠查询时保留本地文件；列表漏项、过滤和查询异常本身不构成远端删除证据。复制时没有远端修改时间则不以同大小跳过；如果列表未提供大小，响应必须提供可验证的长度。
 
 ### 2.4 任务辅助操作
 
-- **强制重建 STRM**（兼容 `overwrite`）：使用仅本次有效的 `RunOptions.RebuildSTRM`，经相同互斥与配置/路径预检；忽略目录缓存，仅原子写 STRM，不复制非 STRM，不执行 sync 清理，保留刮削文件、子目录及孤立文件，不修改任务配置。当前配置缓存失效且不重新发布（本次没有处理复制文件），使下次普通增量完整扫描。
+- **强制重建 STRM**（兼容 `overwrite`）：使用仅本次有效的 `RunOptions.RebuildSTRM`，经相同互斥与配置/路径预检；忽略目录缓存，仅原子写 STRM，不复制非 STRM，不执行 sync 清理，保留刮削文件、子目录及孤立文件，不修改任务配置。写入前失效该任务所有配置的缓存，不重新发布；即便恢复到曾运行的配置，下次普通增量也会完整扫描。
 - **一键清除**（`clear`，危险）：删除整个输出目录（含所有刮削文件及子目录）后建空目录，不可恢复；清除任务缓存，不修改配置
 - **STRM 批量替换**（`strm_replace`）：遍历任务目录下 `.strm`，按文本/正则替换内容（换域名/端口后无需重新生成），返回实际改动文件数
 
@@ -272,8 +271,8 @@ type Driver interface {
 ## 7. 并发、停止与日志
 
 - `task.Manager` 用 `running map` 互斥：同一任务并发触发返回「任务正在运行中」；Cron 链 `SkipIfStillRunning` 跳过重叠
-- **停止**：每次 `Run` 创建 `context.WithCancel` 存入 `cancel map`；`Stop` 调 cancel → 生成器 `walkDir` 每轮检查 `ctx.Err()` 中断，net/http 的 `NewRequestWithContext` 一并取消进行中的网络请求；已停止任务错误固定「任务已停止」
-- **任务日志缓冲**（`task.LogBuffer`）：环形缓冲上限 50000 行，按任务隔离，每次运行开始重置；生成器经 `SetLogger` 注入；支持 SSE 订阅者（订阅时快照 + 增量实时推送，无丢失无乱序）；前端也可轮询 `?after={seq}`
+- **停止**：每次 `Run` 保存独立的取消函数和完成信号。`Stop` 取消本次运行及其网络请求，并最多等待 5 秒收尾；用户取消与持久化错误单独记录。
+- **任务日志**（`task.LogBuffer`）：实时缓冲按任务隔离，最多 50000 行；新运行更换缓冲但沿用序号。SSE 正常结束发 `done`，落后订阅用原游标续传，缓存淘汰时明确报告缺口；也支持增量轮询。持久化分批执行，不阻塞日志缓冲的互斥锁；待写积压队列上限 8192 行（另有最多一批正在写入），积压丢行在运行收尾时附警告。
 - **状态推送**：Manager `SetOnState` 钩子，RunAll 逐任务开始/结束合并为 500ms 节流一次广播
 
 ---

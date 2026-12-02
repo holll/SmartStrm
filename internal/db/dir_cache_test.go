@@ -19,7 +19,7 @@ func TestDirCache(t *testing.T) {
 
 	// 模拟 3000 个目录
 	cache := map[string]int64{}
-	for i := 0; i < 3000; i++ {
+	for i := range 3000 {
 		cache[fmt.Sprintf("/115/FC2/D%04d", i)] = int64(1700000000 + i)
 	}
 
