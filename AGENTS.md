@@ -1,4 +1,4 @@
-# AGENT.md — SmartStrm-Go 协作指南
+# AGENTS.md — SmartStrm-Go 协作指南
 
 适用范围：整个仓库。项目把 OpenList/AList 目录映射成供 Emby/Jellyfin 使用的本地 `.strm` 文件，保持纯 Go、SQLite、单二进制和内嵌管理页的交付方式。用户用法见 [README](README.md)，设计和接口见 [架构文档](docs/architecture.md)与 [API 文档](docs/api.md)。文档与实现不一致时，先核对源码和测试，再随行为改动更新文档。
 
